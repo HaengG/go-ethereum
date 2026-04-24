@@ -294,6 +294,17 @@ func (h *handler) runEthPeer(peer *eth.Peer, handler eth.Handler) error {
 	// after this will be sent via broadcasts.
 	h.syncTransactions(peer)
 
+	// PoA2: push the current head block to newly connected peers so they
+	// can catch up even if they missed the original seal-time broadcast.
+	if head := h.chain.CurrentBlock(); head != nil && head.Number.Uint64() > 0 {
+		headBlock := h.chain.GetBlockByNumber(head.Number.Uint64())
+		if headBlock != nil {
+			peer.SendNewBlock(headBlock, headBlock.Difficulty())
+			peer.Log().Info("PoA2: sent head block to new peer",
+				"number", headBlock.NumberU64(), "hash", headBlock.Hash())
+		}
+	}
+
 	// Create a notification channel for pending requests if the peer goes down
 	dead := make(chan struct{})
 	defer close(dead)
@@ -449,6 +460,29 @@ func (h *handler) Stop() {
 	h.wg.Wait()
 
 	log.Info("Ethereum protocol stopped")
+}
+
+// BroadcastBlock sends a sealed block to all connected peers, optionally
+// excluding one peer (the sender during re-broadcast to avoid loops).
+func (h *handler) BroadcastBlock(block *types.Block, exclude ...string) {
+	h.peers.lock.Lock()
+	peerlist := slices.Collect(maps.Values(h.peers.peers))
+	h.peers.lock.Unlock()
+
+	skip := ""
+	if len(exclude) > 0 {
+		skip = exclude[0]
+	}
+	td := block.Difficulty() // per-block difficulty (sufficient for PoA2)
+	sent := 0
+	for _, p := range peerlist {
+		if p.ID() == skip {
+			continue
+		}
+		p.SendNewBlock(block, td) //nolint:errcheck
+		sent++
+	}
+	log.Debug("PoA2: broadcast block to peers", "number", block.NumberU64(), "sent", sent, "total", len(peerlist))
 }
 
 // BroadcastTransactions will propagate a batch of transactions

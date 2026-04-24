@@ -23,14 +23,18 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts"
+	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/poa2"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/filtermaps"
 	"github.com/ethereum/go-ethereum/core/history"
@@ -355,6 +359,14 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	eth.miner.SetExtra(makeExtraData(config.Miner.ExtraData))
 	eth.miner.SetPrioAddresses(config.TxPool.Locals)
 
+	// PoA2: SAM+ subscription is wired here; Authorize + sealing loop are
+	// started in Start() after accounts are unlocked.
+	if _, ok := eth.engine.(*poa2.PoA2); ok {
+		if chainConfig.PoA2 != nil && chainConfig.PoA2.SAMEnabled {
+			eth.engine.(*poa2.PoA2).StartSAM(eth.txPool)
+		}
+	}
+
 	eth.APIBackend = &EthAPIBackend{stack.Config().ExtRPCEnabled(), stack.Config().AllowUnprotectedTxs, eth, nil}
 	if eth.APIBackend.allowUnprotectedTxs {
 		log.Info("Unprotected transactions allowed")
@@ -398,7 +410,7 @@ func (s *Ethereum) APIs() []rpc.API {
 	apis := ethapi.GetAPIs(s.APIBackend)
 
 	// Append all the local APIs and return
-	return append(apis, []rpc.API{
+	all := []rpc.API{
 		{
 			Namespace: "miner",
 			Service:   NewMinerAPI(s),
@@ -415,7 +427,11 @@ func (s *Ethereum) APIs() []rpc.API {
 			Namespace: "net",
 			Service:   s.netRPCService,
 		},
-	}...)
+	}
+	if p2engine, ok := s.engine.(*poa2.PoA2); ok {
+		all = append(all, p2engine.APIs(s.blockchain)...)
+	}
+	return append(apis, all...)
 }
 
 func (s *Ethereum) ResetWithGenesisBlock(gb *types.Block) {
@@ -465,6 +481,51 @@ func (s *Ethereum) Start() error {
 	// start log indexer
 	s.filterMaps.Start()
 	go s.updateFilterMapsHeads()
+
+	// PoA2: Authorize signing key and start the sealing loop.
+	if p2engine, ok := s.engine.(*poa2.PoA2); ok {
+		etherbase := s.config.Miner.Etherbase
+		if etherbase == (common.Address{}) {
+			for _, w := range s.accountManager.Wallets() {
+				if accts := w.Accounts(); len(accts) > 0 {
+					etherbase = accts[0].Address
+					log.Info("PoA2: auto-selected validator", "address", etherbase)
+					break
+				}
+			}
+		}
+		if etherbase != (common.Address{}) {
+			// Get the keystore backend and unlock the account with the password file.
+			// --unlock is deprecated in modern geth, so we unlock explicitly here.
+			var ks *keystore.KeyStore
+			if backends := s.accountManager.Backends(keystore.KeyStoreType); len(backends) > 0 {
+				ks = backends[0].(*keystore.KeyStore)
+			}
+			if ks == nil {
+				log.Warn("PoA2: keystore backend not available; sealing disabled")
+			} else {
+				passphrase := poa2ReadPassword(s.config.PoA2PasswordFile)
+				acct := accounts.Account{Address: etherbase}
+				if err := ks.Unlock(acct, passphrase); err != nil {
+					log.Warn("PoA2: failed to unlock validator key", "address", etherbase, "err", err)
+				} else {
+					// data is the raw sealHash (already 32 bytes); sign it directly.
+					p2engine.Authorize(etherbase, func(account accounts.Account, mimeType string, data []byte) ([]byte, error) {
+						return ks.SignHash(account, data)
+					})
+					log.Info("PoA2: validator authorised", "address", etherbase)
+				}
+			}
+		} else {
+			log.Warn("PoA2: no validator account; sealing disabled")
+		}
+		p2engine.SetPeerCountFn(func() int { return s.p2pServer.PeerCount() })
+		p2engine.SetBlockBroadcastFn(func(block *types.Block) {
+			s.handler.BroadcastBlock(block)
+		})
+		p2engine.StartSealingLoop(s.blockchain, s.miner)
+	}
+
 	return nil
 }
 
@@ -602,4 +663,19 @@ func (s *Ethereum) Stop() error {
 	s.eventMux.Stop()
 
 	return nil
+}
+
+// poa2ReadPassword reads the first line from the given password file.
+// Returns an empty string if the file cannot be read or is empty.
+func poa2ReadPassword(file string) string {
+	if file == "" {
+		return ""
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		log.Warn("PoA2: cannot read password file", "file", file, "err", err)
+		return ""
+	}
+	lines := strings.SplitN(string(data), "\n", 2)
+	return strings.TrimRight(lines[0], "\r")
 }

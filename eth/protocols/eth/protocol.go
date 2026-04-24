@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/forkid"
@@ -281,6 +282,12 @@ type PooledTransactionsRLPPacket struct {
 	PooledTransactionsRLPResponse
 }
 
+// NewBlockPacket is the network packet for broadcasting new blocks (PoA2).
+type NewBlockPacket struct {
+	Block *types.Block
+	TD    *big.Int
+}
+
 // BlockRangeUpdatePacket is an announcement of the node's available block range.
 type BlockRangeUpdatePacket struct {
 	EarliestBlock   uint64
@@ -323,6 +330,9 @@ func (*ReceiptsResponse) Kind() byte   { return ReceiptsMsg }
 
 func (*ReceiptsRLPResponse) Name() string { return "Receipts" }
 func (*ReceiptsRLPResponse) Kind() byte   { return ReceiptsMsg }
+
+func (*NewBlockPacket) Name() string         { return "NewBlock" }
+func (*NewBlockPacket) Kind() byte           { return NewBlockMsg }
 
 func (*BlockRangeUpdatePacket) Name() string { return "BlockRangeUpdate" }
 func (*BlockRangeUpdatePacket) Kind() byte   { return BlockRangeUpdateMsg }

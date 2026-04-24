@@ -140,6 +140,24 @@ func (miner *Miner) BuildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 	return miner.buildPayload(ctx, args, witness)
 }
 
+// GeneratePoA2Block builds an unsigned block for a standalone PoA chain.
+// It uses the current chain head as parent and fills in pending transactions.
+// The returned block has no signature in its extra-data; the PoA2 engine's
+// Seal() must be called on it before inserting into the chain.
+func (miner *Miner) GeneratePoA2Block(timestamp uint64, coinbase common.Address) (*types.Block, error) {
+	params := &generateParams{
+		timestamp:  timestamp,
+		forceTime:  true,
+		coinbase:   coinbase,
+		noTxs:      false,
+	}
+	result := miner.generateWork(context.Background(), params, false)
+	if result.err != nil {
+		return nil, result.err
+	}
+	return result.block, nil
+}
+
 // getPending retrieves the pending block based on the current head block.
 // The result might be nil if pending generation is failed.
 func (miner *Miner) getPending() *newPayloadResult {

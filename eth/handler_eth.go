@@ -24,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 )
 
@@ -80,6 +81,43 @@ func (h *ethHandler) Handle(peer *eth.Peer, packet eth.Packet) error {
 			return fmt.Errorf("PooledTransactions: %v", err)
 		}
 		return h.txFetcher.Enqueue(peer.ID(), txs, true)
+
+	case *eth.NewBlockPacket:
+		// PoA2: a peer broadcast a full block.  Insert it into our chain.
+		block := packet.Block
+		if block == nil {
+			return nil
+		}
+		localHead := h.chain.CurrentBlock()
+		if block.NumberU64() <= localHead.Number.Uint64() {
+			return nil // already have this or older block
+		}
+		if _, err := h.chain.InsertChain(types.Blocks{block}); err != nil {
+			log.Warn("PoA2: failed to import broadcast block",
+				"number", block.NumberU64(), "hash", block.Hash().TerminalString(), "err", err)
+			return nil // don't disconnect peer for a bad block
+		}
+		log.Info("PoA2: imported broadcast block",
+			"number", block.NumberU64(), "hash", block.Hash().TerminalString())
+		// Re-broadcast to our other peers so the block propagates across the
+		// entire network (star topology: only node1 is directly connected).
+		(*handler)(h).BroadcastBlock(block, peer.ID())
+		return nil
+
+	case *eth.BlockRangeUpdatePacket:
+		// If this peer is ahead of us, kick off a BeaconSync to catch up.
+		localHead := h.chain.CurrentBlock()
+		if packet.LatestBlock > localHead.Number.Uint64() {
+			go func() {
+				dl := (*handler)(h).downloader
+				header, err := dl.GetHeader(packet.LatestBlockHash)
+				if err != nil || header == nil {
+					return
+				}
+				dl.BeaconSync(header, header) //nolint:errcheck
+			}()
+		}
+		return nil
 
 	default:
 		return fmt.Errorf("unexpected eth packet type: %T", packet)

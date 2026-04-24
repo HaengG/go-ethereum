@@ -490,6 +490,7 @@ type ChainConfig struct {
 	// Various consensus engines
 	Ethash             *EthashConfig       `json:"ethash,omitempty"`
 	Clique             *CliqueConfig       `json:"clique,omitempty"`
+	PoA2               *PoA2Config         `json:"poa2,omitempty"`
 	BlobScheduleConfig *BlobScheduleConfig `json:"blobSchedule,omitempty"`
 }
 
@@ -510,6 +511,22 @@ type CliqueConfig struct {
 // String implements the stringer interface, returning the consensus engine details.
 func (c CliqueConfig) String() string {
 	return fmt.Sprintf("clique(period: %d, epoch: %d)", c.Period, c.Epoch)
+}
+
+// PoA2Config is the consensus engine config for PureChain PoA² sealing.
+type PoA2Config struct {
+	Period              uint64 `json:"period"`              // Seconds between blocks (default: 1)
+	Epoch               uint64 `json:"epoch"`               // Checkpoint/vote-reset interval (default: 30000)
+	InactivityThreshold uint64 `json:"inactivityThreshold"` // Missed blocks before inactive (default: 10)
+	VoteExpiry          uint64 `json:"voteExpiry"`          // Transition vote TTL in blocks (default: 50)
+	EmergencyThreshold  uint64 `json:"emergencyThreshold"`  // Inactive count to trigger emergency (default: 2)
+	SAMEnabled          bool   `json:"samEnabled"`          // SAM+ auto-mining (default: true)
+	SAMCooldown         uint64 `json:"samCooldown"`         // SAM+ cooldown in seconds (default: 10)
+}
+
+// String implements the stringer interface.
+func (c PoA2Config) String() string {
+	return fmt.Sprintf("poa2(period: %d, epoch: %d, inactivity: %d)", c.Period, c.Epoch, c.InactivityThreshold)
 }
 
 // String implements the fmt.Stringer interface, returning a string representation

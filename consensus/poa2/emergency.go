@@ -18,6 +18,8 @@ const emergencyVanityMarker = byte(0xEE)
 
 // isEmergency reports whether the snapshot is in emergency mode, i.e. more than
 // half of the active validators have missed enough blocks to be considered inactive.
+// Validators that have never sealed (LastActive == 0) are in the initial sync grace
+// period and are excluded — they may not have had a chance to participate yet.
 func (s *Snapshot) isEmergency() bool {
 	threshold := s.config.InactivityThreshold
 	if threshold == 0 {
@@ -25,6 +27,9 @@ func (s *Snapshot) isEmergency() bool {
 	}
 	inactive := 0
 	for addr := range s.Signers {
+		if s.LastActive[addr] == 0 {
+			continue
+		}
 		if s.InactiveCount[addr] >= threshold {
 			inactive++
 		}

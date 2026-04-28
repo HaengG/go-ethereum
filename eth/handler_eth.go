@@ -89,8 +89,8 @@ func (h *ethHandler) Handle(peer *eth.Peer, packet eth.Packet) error {
 			return nil
 		}
 		localHead := h.chain.CurrentBlock()
-		if block.NumberU64() <= localHead.Number.Uint64() {
-			return nil // already have this or older block
+		if block.NumberU64() < localHead.Number.Uint64() {
+			return nil // strictly older block, skip
 		}
 		if _, err := h.chain.InsertChain(types.Blocks{block}); err != nil {
 			log.Warn("PoA2: failed to import broadcast block",

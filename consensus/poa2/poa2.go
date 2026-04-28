@@ -80,6 +80,11 @@ type PoA2 struct {
 	closeCh chan struct{}  // closed by Close() to stop background goroutines
 	wg      sync.WaitGroup
 
+	// soloMode is set when errRecentlySigned fires but the chain head hasn't
+	// advanced (all other validators stopped).  The next Seal() call skips
+	// the spam-protection window so the chain can keep moving.
+	soloMode bool
+
 	lock sync.RWMutex
 }
 
@@ -350,12 +355,31 @@ func (p *PoA2) verifySeal(snap *Snapshot, header *types.Header) error {
 		}
 	}
 
-	// Spam protection: active validators can't sign two consecutive windows
+	// Spam protection: active validators can't sign two consecutive windows.
+	// Skip when:
+	//   (a) soloMode is set — we waited a full period with no other validator sealing
+	//   (b) no other validator appears in the recent window — bootstrap / solo-recovery
+	// Both conditions indicate this node is the sole active signer; enforcing the
+	// gap would stall the chain permanently.
 	if !emergency {
-		for seen, recent := range snap.Recents {
-			if recent == signer {
-				if limit := uint64(len(snap.Signers)/2 + 1); seen > number-limit {
-					return errRecentlySigned
+		p.lock.RLock()
+		solo := p.soloMode
+		p.lock.RUnlock()
+		if !solo {
+			hasOtherRecent := false
+			for _, addr := range snap.Recents {
+				if addr != signer {
+					hasOtherRecent = true
+					break
+				}
+			}
+			if hasOtherRecent {
+				for seen, recent := range snap.Recents {
+					if recent == signer {
+						if limit := uint64(len(snap.Signers)/2 + 1); seen > number-limit {
+							return errRecentlySigned
+						}
+					}
 				}
 			}
 		}
@@ -398,24 +422,32 @@ func (p *PoA2) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 		// Emergency block: standby validator seals with special difficulty
 		header.Difficulty = new(big.Int).Set(emergencyDifficulty)
 	} else {
-		// Cast a random Clique-style proposal vote if we have pending proposals
 		if number%p.config.Epoch != 0 {
-			p.lock.RLock()
-			addresses := make([]common.Address, 0, len(p.proposals))
-			for addr, auth := range p.proposals {
-				if snap.validVote(addr, auth) {
-					addresses = append(addresses, addr)
+			// Transition vote takes priority: if any active validator has exceeded
+			// the inactivity threshold, embed a standby→active promotion vote.
+			if target, repl, hasVote := snap.findTransitionTarget(signer); hasVote {
+				header.Nonce = nonceTransitionVote
+				header.Coinbase = repl
+				copy(header.MixDigest[:common.AddressLength], target[:])
+			} else {
+				// Fall back to Clique-style governance proposal vote.
+				p.lock.RLock()
+				addresses := make([]common.Address, 0, len(p.proposals))
+				for addr, auth := range p.proposals {
+					if snap.validVote(addr, auth) {
+						addresses = append(addresses, addr)
+					}
 				}
-			}
-			if len(addresses) > 0 {
-				header.Coinbase = addresses[rand.Intn(len(addresses))]
-				if p.proposals[header.Coinbase] {
-					copy(header.Nonce[:], nonceAuthVote)
-				} else {
-					copy(header.Nonce[:], nonceDropVote)
+				if len(addresses) > 0 {
+					header.Coinbase = addresses[rand.Intn(len(addresses))]
+					if p.proposals[header.Coinbase] {
+						copy(header.Nonce[:], nonceAuthVote)
+					} else {
+						copy(header.Nonce[:], nonceDropVote)
+					}
 				}
+				p.lock.RUnlock()
 			}
-			p.lock.RUnlock()
 		}
 		header.Difficulty = calcDifficulty(snap, signer)
 	}
@@ -438,8 +470,11 @@ func (p *PoA2) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 		header.Extra = EncodeNonEpochExtra(vanity)
 	}
 
-	// MixDigest is zero for non-transition blocks; Seal() sets it for transition votes.
-	header.MixDigest = common.Hash{}
+	// MixDigest encodes the target validator address for transition vote blocks;
+	// zero for all other blocks.
+	if header.Nonce != nonceTransitionVote {
+		header.MixDigest = common.Hash{}
+	}
 
 	parent := chain.GetHeader(header.ParentHash, number-1)
 	if parent == nil {
@@ -523,26 +558,32 @@ func (p *PoA2) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 	}
 
 	// Spam protection: return immediately so the sealing loop can handle back-off.
+	// Skip when:
+	//   (a) no other validator appears in the recent window — bootstrap / solo-recovery
+	//   (b) soloMode is active — we already waited one full period with no peer sealing
 	if !emergency {
-		for seen, recent := range snap.Recents {
-			if recent == signer {
-				if limit := uint64(len(snap.Signers)/2 + 1); seen > number-limit {
-					log.Info("PoA2: signed recently, waiting for next turn")
-					return errRecentlySigned
+		p.lock.RLock()
+		solo := p.soloMode
+		p.lock.RUnlock()
+
+		if !solo {
+			hasOtherRecent := false
+			for _, addr := range snap.Recents {
+				if addr != signer {
+					hasOtherRecent = true
+					break
 				}
 			}
-		}
-	}
-
-	// Out-of-turn validators add a short random wiggle so the in-turn validator
-	// can seal first. The sealing loop already waited for the block timestamp, so
-	// we do NOT add another full-period delay here.
-	if !emergency && !snap.inturn(number, signer) {
-		wiggle := time.Duration(len(snap.Signers)+1) * 500 * time.Millisecond
-		select {
-		case <-stop:
-			return nil
-		case <-time.After(time.Duration(rand.Int63n(int64(wiggle)))):
+			if hasOtherRecent {
+				for seen, recent := range snap.Recents {
+					if recent == signer {
+						if limit := uint64(len(snap.Signers)/2 + 1); seen > number-limit {
+							log.Info("PoA2: signed recently, waiting for next turn")
+							return errRecentlySigned
+						}
+					}
+				}
+			}
 		}
 	}
 

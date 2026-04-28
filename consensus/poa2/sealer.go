@@ -114,6 +114,12 @@ func (p *PoA2) sealingLoop(chain chainWithInsert, builder BlockBuilder) {
 			}
 		}
 
+		// If the canonical head changed during the eligibility check / wiggle,
+		// another validator already sealed this slot — skip immediately.
+		if chain.CurrentHeader().Hash() != parent.Hash() {
+			continue
+		}
+
 		// SAM+: if enabled, skip empty blocks when there are no pending txs
 		if p.sam != nil {
 			p.sam.mu.Lock()
@@ -180,10 +186,20 @@ func (p *PoA2) sealingLoop(chain chainWithInsert, builder BlockBuilder) {
 			cancel()
 			if errors.Is(err, errRecentlySigned) {
 				// Back off for one full period so the recently-signed window can expire.
+				headBefore := chain.CurrentHeader().Hash()
 				select {
 				case <-p.closeCh:
 					return
 				case <-time.After(period):
+				}
+				// If nobody else produced a block during our wait, we are the sole
+				// active validator.  Enable solo mode so the next Seal() skips the
+				// spam-protection window and keeps the chain moving.
+				if chain.CurrentHeader().Hash() == headBefore {
+					p.lock.Lock()
+					p.soloMode = true
+					p.lock.Unlock()
+					log.Info("PoA2: solo mode activated (no other validator sealing)")
 				}
 			} else {
 				log.Warn("PoA2 sealer: Seal() failed", "err", err)
@@ -213,6 +229,11 @@ func (p *PoA2) sealingLoop(chain chainWithInsert, builder BlockBuilder) {
 			log.Warn("PoA2 sealer: insert failed",
 				"number", sealed.Number(), "err", err)
 		} else {
+			// Clear solo mode now that we have a confirmed block — normal spam
+			// protection resumes for subsequent blocks.
+			p.lock.Lock()
+			p.soloMode = false
+			p.lock.Unlock()
 			log.Info("PoA2: committed block",
 				"number", sealed.Number(),
 				"hash", sealed.Hash().Hex()[:10],
@@ -245,21 +266,77 @@ func (p *PoA2) waitForInitialSync(chain chainWithInsert, period time.Duration) {
 	peerFn := p.peerCountFn
 	p.lock.RUnlock()
 
-	// Case 1: we already have blocks — give a brief sync window.
+	// Case 1: we already have blocks — wait for catch-up sync before sealing.
+	// The sealing loop and the sync engine both call InsertChain; running both
+	// concurrently drops sync throughput from ~2 blk/s to ~0.25 blk/s, which
+	// is slower than block production and the gap never closes.
+	// Holding off the sealing loop lets the sync engine catch up first.
 	if head > 0 {
-		log.Info("PoA2: chain not at genesis, brief sync wait", "head", head)
-		select {
-		case <-p.closeCh:
-			return
-		case <-time.After(2 * time.Second):
+		graceWindow := 5 * period
+		if graceWindow < 60*time.Second {
+			graceWindow = 60 * time.Second
 		}
-		return
+		log.Info("PoA2: chain not at genesis, waiting for catch-up sync",
+			"head", head, "grace", graceWindow)
+
+		// Wait up to 10s for at least one peer to appear (P2P reconnect takes 1-3s).
+		peerConnectDeadline := time.After(10 * time.Second)
+		peerConnectTicker := time.NewTicker(200 * time.Millisecond)
+		hasPeers := false
+	peerConnectLoop:
+		for {
+			select {
+			case <-p.closeCh:
+				peerConnectTicker.Stop()
+				return
+			case <-peerConnectDeadline:
+				break peerConnectLoop
+			case <-peerConnectTicker.C:
+				if peerFn != nil && peerFn() > 0 {
+					hasPeers = true
+					break peerConnectLoop
+				}
+			}
+		}
+		peerConnectTicker.Stop()
+
+		if !hasPeers {
+			// No peers after 10s: isolated restart; seal immediately.
+			log.Info("PoA2: no peers after wait, starting to seal immediately",
+				"head", chain.CurrentHeader().Number.Uint64())
+			return
+		}
+
+		// Peers connected: poll until our head timestamp is within 2 periods of
+		// now (i.e. we're fully caught up), or the grace window expires.
+		graceDone := time.After(graceWindow - 10*time.Second)
+		syncTicker := time.NewTicker(500 * time.Millisecond)
+		defer syncTicker.Stop()
+		for {
+			select {
+			case <-p.closeCh:
+				return
+			case <-graceDone:
+				log.Info("PoA2: catch-up sync grace expired, starting to seal",
+					"head", chain.CurrentHeader().Number.Uint64())
+				return
+			case <-syncTicker.C:
+				curr := chain.CurrentHeader()
+				now := uint64(time.Now().Unix())
+				if curr.Time+2*uint64(p.config.Period) >= now {
+					log.Info("PoA2: catch-up sync complete, joining seal rotation",
+						"head", curr.Number.Uint64())
+					return
+				}
+			}
+		}
 	}
 
 	// Case 2 vs 3: at genesis — are we the bootstrap node (first validator)
-	// or a joining node?  P2P connections take 1-2s to establish, so we
-	// must wait before checking the peer count.
-	peerWaitTimeout := 10 * time.Second
+	// or a joining node?  Static-peer P2P connections on geth can take up to
+	// 45s to establish after the P2P server starts (initialization overhead),
+	// so we wait longer than the old 10s before declaring bootstrap mode.
+	peerWaitTimeout := 45 * time.Second
 	log.Info("PoA2: at genesis, waiting for peers", "timeout", peerWaitTimeout)
 
 	hasPeers := false
@@ -290,13 +367,46 @@ func (p *PoA2) waitForInitialSync(chain chainWithInsert, period time.Duration) {
 		return
 	}
 
-	// Case 3: at genesis WITH peers → another node is already producing
-	// blocks.  Wait until our chain head advances (sync) or timeout.
-	graceWindow := 5 * period
-	if graceWindow < 15*time.Second {
-		graceWindow = 15 * time.Second
+	// Case 3: at genesis WITH peers.
+	// Probe for 10s: if the chain advances (peers are ahead of us), continue
+	// with a full sync grace window.  If the chain stays at block 0, all peers
+	// are also at genesis — we are the bootstrap node and should start sealing.
+	probeTime := 10 * time.Second
+	log.Info("PoA2: peers found at genesis, probing for existing chain", "probe", probeTime)
+
+	probeDone := time.After(probeTime)
+	probeTicker := time.NewTicker(500 * time.Millisecond)
+	chainAdvanced := false
+probeLoop:
+	for {
+		select {
+		case <-p.closeCh:
+			probeTicker.Stop()
+			return
+		case <-probeDone:
+			break probeLoop
+		case <-probeTicker.C:
+			if chain.CurrentHeader().Number.Uint64() > 0 {
+				chainAdvanced = true
+				break probeLoop
+			}
+		}
 	}
-	log.Info("PoA2: joining node, waiting for chain sync from peers", "grace", graceWindow)
+	probeTicker.Stop()
+
+	if !chainAdvanced {
+		// All peers are also at genesis — nobody is producing blocks yet.
+		// Bootstrap: start sealing so the network can begin.
+		log.Info("PoA2: all peers at genesis, bootstrapping as first sealer")
+		return
+	}
+
+	// Chain is advancing from peers → wait for full sync before sealing.
+	graceWindow := 5 * period
+	if graceWindow < 60*time.Second {
+		graceWindow = 60 * time.Second
+	}
+	log.Info("PoA2: chain advancing from peers, waiting for sync", "grace", graceWindow)
 
 	deadline := time.After(graceWindow)
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -307,12 +417,15 @@ func (p *PoA2) waitForInitialSync(chain chainWithInsert, period time.Duration) {
 		case <-p.closeCh:
 			return
 		case <-deadline:
-			log.Info("PoA2: sync wait expired, starting to seal")
+			log.Info("PoA2: sync wait expired, starting to seal",
+				"head", chain.CurrentHeader().Number.Uint64())
 			return
 		case <-ticker.C:
-			if chain.CurrentHeader().Number.Uint64() > 0 {
+			curr := chain.CurrentHeader()
+			now := uint64(time.Now().Unix())
+			if curr.Time+2*uint64(p.config.Period) >= now {
 				log.Info("PoA2: synced from network, joining seal rotation",
-					"head", chain.CurrentHeader().Number.Uint64())
+					"head", curr.Number.Uint64())
 				return
 			}
 		}

@@ -36,11 +36,16 @@ func (s *Snapshot) processTransitionVote(header *types.Header, signer common.Add
 	replacement := header.Coinbase
 	target := common.Address(header.MixDigest[:common.AddressLength])
 
-	// Target must be an active validator that has exceeded the inactivity threshold.
+	// Target must be an active validator that has exceeded the inactivity threshold
+	// AND has sealed at least one block (LastActive > 0 means it had a chance to
+	// participate; LastActive == 0 means it is still in the initial sync grace period).
 	if _, active := s.Signers[target]; !active {
 		return
 	}
 	if s.InactiveCount[target] < s.config.InactivityThreshold {
+		return
+	}
+	if s.LastActive[target] == 0 {
 		return
 	}
 
@@ -132,6 +137,56 @@ func (s *Snapshot) executeTransition(target, replacement common.Address, number 
 		}
 	}
 	s.TransitionVotes = filtered
+}
+
+// findTransitionTarget returns the inactive active validator to demote and the
+// standby validator to promote. Returns (target, replacement, true) when a
+// valid candidate pair exists, zero addresses and false otherwise.
+//
+// Selection is deterministic so that all active validators converge on the
+// same (target, replacement) pair:
+//   - target:      active validator with the highest InactiveCount above threshold
+//     (ties broken by lexicographically smaller address)
+//   - replacement: lexicographically first standby validator
+func (s *Snapshot) findTransitionTarget(self common.Address) (target, replacement common.Address, ok bool) {
+	threshold := s.config.InactivityThreshold
+	if threshold == 0 {
+		threshold = 10
+	}
+	if len(s.Standbys) == 0 {
+		return
+	}
+	var bestCount uint64
+	for addr := range s.Signers {
+		if addr == self {
+			continue
+		}
+		// Validators that have never sealed (LastActive == 0) are in their initial
+		// sync grace period and must not be voted out yet.
+		if s.LastActive[addr] == 0 {
+			continue
+		}
+		count := s.InactiveCount[addr]
+		if count < threshold {
+			continue
+		}
+		if !ok || count > bestCount || (count == bestCount && addr.Hex() < target.Hex()) {
+			target = addr
+			bestCount = count
+			ok = true
+		}
+	}
+	if !ok {
+		return
+	}
+	first := true
+	for addr := range s.Standbys {
+		if first || addr.Hex() < replacement.Hex() {
+			replacement = addr
+			first = false
+		}
+	}
+	return
 }
 
 // expireTransitionVotes removes votes older than VoteExpiry blocks.

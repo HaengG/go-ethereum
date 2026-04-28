@@ -120,14 +120,21 @@ func (p *PoA2) sealingLoop(chain chainWithInsert, builder BlockBuilder) {
 			continue
 		}
 
-		// SAM+: if enabled, skip empty blocks when there are no pending txs
+		// SAM+: block until a TX is pending (gate open) or the engine closes.
+		// Using waitForGate instead of polling gives near-instant response when
+		// the first TX arrives after an idle period.
 		if p.sam != nil {
-			p.sam.mu.Lock()
-			state := p.sam.state
-			p.sam.mu.Unlock()
-			if state == SAMIdle {
-				time.Sleep(200 * time.Millisecond)
+			if !p.sam.waitForGate(p.closeCh) {
+				return
+			}
+			// Head may have changed while we were waiting — restart if so.
+			if chain.CurrentHeader().Hash() != parent.Hash() {
 				continue
+			}
+			// Refresh timestamp: a long SAM wait makes nextTime stale.
+			freshNow := uint64(time.Now().Unix())
+			if nextTime < freshNow {
+				nextTime = freshNow
 			}
 		}
 
@@ -336,7 +343,14 @@ func (p *PoA2) waitForInitialSync(chain chainWithInsert, period time.Duration) {
 	// or a joining node?  Static-peer P2P connections on geth can take up to
 	// 45s to establish after the P2P server starts (initialization overhead),
 	// so we wait longer than the old 10s before declaring bootstrap mode.
+	//
+	// When SAM+ is enabled the node will not produce empty blocks, so there is
+	// no genesis-fork risk even if we start the sealing loop before seeing all
+	// peers.  Use a short probe so the node can respond to the first TX quickly.
 	peerWaitTimeout := 45 * time.Second
+	if p.sam != nil {
+		peerWaitTimeout = 5 * time.Second
+	}
 	log.Info("PoA2: at genesis, waiting for peers", "timeout", peerWaitTimeout)
 
 	hasPeers := false

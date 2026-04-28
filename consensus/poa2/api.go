@@ -112,3 +112,36 @@ func (api *API) PendingTransitions(number *rpc.BlockNumber) ([]*TransitionVote, 
 	}
 	return snap.TransitionVotes, nil
 }
+
+// SAMStatusResult is the response type for GetSAMStatus.
+type SAMStatusResult struct {
+	Enabled  bool   `json:"enabled"`
+	State    string `json:"state"`
+	Cooldown uint64 `json:"cooldownSeconds"`
+}
+
+// GetSAMStatus returns the current Smart Auto-Mining state of this node.
+// State is one of "Idle", "Active", or "Cooldown".
+// If SAM+ is disabled the state field is "Disabled".
+func (api *API) GetSAMStatus() *SAMStatusResult {
+	sam := api.engine.sam
+	if sam == nil {
+		return &SAMStatusResult{Enabled: false, State: "Disabled"}
+	}
+	var stateStr string
+	switch sam.State() {
+	case SAMIdle:
+		stateStr = "Idle"
+	case SAMActive:
+		stateStr = "Active"
+	case SAMCooldown:
+		stateStr = "Cooldown"
+	default:
+		stateStr = "Unknown"
+	}
+	return &SAMStatusResult{
+		Enabled:  true,
+		State:    stateStr,
+		Cooldown: uint64(sam.cooldown.Seconds()),
+	}
+}

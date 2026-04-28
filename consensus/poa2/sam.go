@@ -110,6 +110,13 @@ func (c *SAMController) closeGate() {
 	}
 }
 
+// State returns the current SAM state (safe for concurrent use).
+func (c *SAMController) State() SAMState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state
+}
+
 func (c *SAMController) loop(txCh <-chan core.NewTxsEvent) {
 	defer c.wg.Done()
 

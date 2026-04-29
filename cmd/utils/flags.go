@@ -2076,6 +2076,11 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 			cfg.VMTraceJsonConfig = ctx.String(VMTraceJsonConfigFlag.Name)
 		}
 	}
+
+	// PoA2: thread the password file path so backend.go can unlock the sealing key.
+	if path := ctx.Path(PasswordFileFlag.Name); path != "" {
+		cfg.PoA2PasswordFile = path
+	}
 }
 
 // MakeBeaconLightConfig constructs a beacon light client config based on the

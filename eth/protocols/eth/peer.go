@@ -19,6 +19,7 @@ package eth
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -570,6 +571,11 @@ func (p *Peer) RequestTxs(hashes []common.Hash) error {
 		RequestId:                    id,
 		GetPooledTransactionsRequest: hashes,
 	})
+}
+
+// SendNewBlock propagates a full block to the peer (used by PoA2 consensus).
+func (p *Peer) SendNewBlock(block *types.Block, td *big.Int) error {
+	return p2p.Send(p.rw, NewBlockMsg, &NewBlockPacket{Block: block, TD: td})
 }
 
 // SendBlockRangeUpdate sends a notification about our available block range to the peer.

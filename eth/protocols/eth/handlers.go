@@ -651,6 +651,19 @@ func handlePooledTransactions(backend Backend, msg Decoder, peer *Peer) error {
 	return backend.Handle(peer, &resp)
 }
 
+// handleNewBlock is invoked when a peer broadcasts a full block (PoA2).
+func handleNewBlock(backend Backend, msg Decoder, peer *Peer) error {
+	var pkt NewBlockPacket
+	if err := msg.Decode(&pkt); err != nil {
+		return err
+	}
+	if pkt.Block == nil {
+		return nil
+	}
+	// Forward to the handler, which inserts the block into the local chain.
+	return backend.Handle(peer, &pkt)
+}
+
 func handleBlockRangeUpdate(backend Backend, msg Decoder, peer *Peer) error {
 	var update BlockRangeUpdatePacket
 	if err := msg.Decode(&update); err != nil {
@@ -659,7 +672,7 @@ func handleBlockRangeUpdate(backend Backend, msg Decoder, peer *Peer) error {
 	if err := update.Validate(); err != nil {
 		return err
 	}
-	// We don't do anything with these messages for now, just store them on the peer.
 	peer.lastRange.Store(&update)
-	return nil
+	// Forward to the handler so it can trigger sync if the peer is ahead of us.
+	return backend.Handle(peer, &update)
 }

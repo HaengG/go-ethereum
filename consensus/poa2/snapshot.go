@@ -234,9 +234,22 @@ func (s *Snapshot) apply(headers []*types.Header) (*Snapshot, error) {
 			return nil, err
 		}
 
-		// Allow standby signers during emergency mode
+		// Allow standby signers during emergency mode.
+		// Check both snapshot-based emergency AND block-marker-based emergency
+		// (difficulty=3 + vanity[0]=0xEE).  The marker-based check is necessary
+		// because time-based emergency detection (wall-clock stall) can produce
+		// valid emergency blocks before the snapshot's InactiveCount reaches the
+		// threshold.  This mirrors the same logic in verifySeal().
 		if _, active := snap.Signers[signer]; !active {
-			if !snap.isEmergency() {
+			emergency := snap.isEmergency()
+			if !emergency && header.Difficulty != nil &&
+				header.Difficulty.Cmp(emergencyDifficulty) == 0 &&
+				isEmergencyHeader(header.Extra) {
+				if _, standby := snap.Standbys[signer]; standby {
+					emergency = true
+				}
+			}
+			if !emergency {
 				return nil, errUnauthorizedSigner
 			}
 			if _, standby := snap.Standbys[signer]; !standby {

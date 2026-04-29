@@ -93,6 +93,31 @@ func (p *PoA2) sealingLoop(chain chainWithInsert, builder BlockBuilder) {
 			continue
 		}
 		emergency := snap.isEmergency()
+
+		// ── Time-based emergency detection for standby nodes ──────────
+		// When ALL active validators are down, no new blocks are produced,
+		// so the snapshot's InactiveCount never increases and isEmergency()
+		// stays false — a deadlock.  Standby nodes break this by checking
+		// wall-clock time: if the chain head is older than
+		// inactivityThreshold × period, the chain has stalled and the
+		// standby should attempt to seal (emergency takeover).
+		if !emergency && parent.Number.Uint64() >= uint64(p.config.InactivityThreshold) {
+			if _, isStandby := snap.Standbys[signer]; isStandby {
+				threshold := p.config.InactivityThreshold
+				if threshold == 0 {
+					threshold = 10
+				}
+				stallDuration := time.Duration(threshold*p.config.Period) * time.Second
+				chainAge := time.Duration(int64(now)-int64(parent.Time)) * time.Second
+				if chainAge >= stallDuration {
+					log.Info("PoA2: standby detected chain stall — emergency takeover",
+						"chainAge", chainAge, "threshold", stallDuration,
+						"head", parent.Number.Uint64())
+					emergency = true
+				}
+			}
+		}
+
 		if !emergency {
 			if _, ok := snap.Signers[signer]; !ok {
 				// Not an active validator — standby nodes just wait.

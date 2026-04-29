@@ -346,6 +346,18 @@ func (p *PoA2) verifySeal(snap *Snapshot, header *types.Header) error {
 
 	emergency := snap.isEmergency()
 
+	// Accept emergency blocks from standby validators when the block itself
+	// carries the emergency marker (difficulty=3 + vanity[0]=0xEE).  This
+	// covers the time-based emergency case where the snapshot's InactiveCount
+	// hasn't reached the threshold (because no new blocks were produced to
+	// increment it), but the standby correctly detected a chain stall and
+	// sealed a block.
+	if !emergency && header.Difficulty.Cmp(emergencyDifficulty) == 0 && isEmergencyHeader(header.Extra) {
+		if _, standby := snap.Standbys[signer]; standby {
+			emergency = true
+		}
+	}
+
 	if _, active := snap.Signers[signer]; !active {
 		if !emergency {
 			return errUnauthorizedSigner
@@ -418,9 +430,31 @@ func (p *PoA2) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 	signer := p.signer
 	p.lock.RUnlock()
 
-	if snap.isEmergency() {
-		// Emergency block: standby validator seals with special difficulty
+	// Determine emergency state: snapshot-based OR time-based (chain stall).
+	// Guard: skip time-based check on young chains to avoid genesis false positive.
+	isEmg := snap.isEmergency()
+	if !isEmg && number > uint64(snap.config.InactivityThreshold) {
+		if _, isStandby := snap.Standbys[signer]; isStandby {
+			threshold := snap.config.InactivityThreshold
+			if threshold == 0 {
+				threshold = 10
+			}
+			parent := chain.GetHeaderByNumber(number - 1)
+			if parent != nil {
+				stallSec := threshold * snap.config.Period
+				chainAge := uint64(time.Now().Unix()) - parent.Time
+				if chainAge >= stallSec {
+					isEmg = true
+				}
+			}
+		}
+	}
+
+	if isEmg {
+		// Emergency block: set special difficulty and record the sealer in Coinbase
+		// so the block's miner field correctly identifies who produced this block.
 		header.Difficulty = new(big.Int).Set(emergencyDifficulty)
+		header.Coinbase = signer
 	} else {
 		if number%p.config.Epoch != 0 {
 			// Transition vote takes priority: if any active validator has exceeded
@@ -458,7 +492,7 @@ func (p *PoA2) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 		copy(vanity, header.Extra[:extraVanity])
 	}
 
-	if snap.isEmergency() {
+	if isEmg {
 		vanity = markEmergencyVanity(vanity)
 	}
 
@@ -546,6 +580,29 @@ func (p *PoA2) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 	}
 
 	emergency := snap.isEmergency()
+
+	// Time-based emergency: if the chain has been stalled for
+	// inactivityThreshold × period seconds, allow standby validators to seal.
+	// This mirrors the detection in sealingLoop and breaks the deadlock when
+	// all active validators are down and no new blocks increment InactiveCount.
+	// Guard: skip on very young chains (height < inactivityThreshold) to avoid
+	// false positives during genesis bootstrap where chainAge is large.
+	if !emergency && number > uint64(p.config.InactivityThreshold) {
+		if _, isStandby := snap.Standbys[signer]; isStandby {
+			threshold := p.config.InactivityThreshold
+			if threshold == 0 {
+				threshold = 10
+			}
+			stallSec := threshold * p.config.Period
+			parentHeader := chain.GetHeaderByHash(header.ParentHash)
+			if parentHeader != nil {
+				chainAge := uint64(time.Now().Unix()) - parentHeader.Time
+				if chainAge >= stallSec {
+					emergency = true
+				}
+			}
+		}
+	}
 
 	// Verify the signer is eligible to seal this block
 	if _, active := snap.Signers[signer]; !active {

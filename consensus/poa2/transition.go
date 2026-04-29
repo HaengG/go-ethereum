@@ -36,16 +36,14 @@ func (s *Snapshot) processTransitionVote(header *types.Header, signer common.Add
 	replacement := header.Coinbase
 	target := common.Address(header.MixDigest[:common.AddressLength])
 
-	// Target must be an active validator that has exceeded the inactivity threshold
-	// AND has sealed at least one block (LastActive > 0 means it had a chance to
-	// participate; LastActive == 0 means it is still in the initial sync grace period).
+	// Target must be an active validator that has exceeded the inactivity threshold.
+	// The InactiveCount >= threshold check provides a sufficient observation window;
+	// no separate LastActive guard is needed (genesis validators have LastActive==0
+	// because genesis block number is 0, not because they are still syncing).
 	if _, active := s.Signers[target]; !active {
 		return
 	}
 	if s.InactiveCount[target] < s.config.InactivityThreshold {
-		return
-	}
-	if s.LastActive[target] == 0 {
 		return
 	}
 
@@ -161,11 +159,13 @@ func (s *Snapshot) findTransitionTarget(self common.Address) (target, replacemen
 		if addr == self {
 			continue
 		}
-		// Validators that have never sealed (LastActive == 0) are in their initial
-		// sync grace period and must not be voted out yet.
-		if s.LastActive[addr] == 0 {
-			continue
-		}
+		// Grace period for newly-promoted validators: if a validator was promoted
+		// via executeTransition (LastActive == promotion block, non-zero) but has
+		// not yet sealed, skip it until its InactiveCount exceeds 2×threshold.
+		// Genesis validators (LastActive == 0 because genesis number == 0) are NOT
+		// exempt — if they have been inactive for threshold blocks they are fair
+		// game.  The InactiveCount >= threshold check below already guarantees a
+		// sufficient observation window.
 		count := s.InactiveCount[addr]
 		if count < threshold {
 			continue

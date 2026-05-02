@@ -86,6 +86,33 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	if !rules.IsPrague && tx.Type() == types.SetCodeTxType {
 		return fmt.Errorf("%w: type %d rejected, pool not yet in Prague", core.ErrTxTypeNotSupported, tx.Type())
 	}
+	// Validate PQC transaction phases based on fork blocks
+	// Phase 0: only legacy TXs allowed
+	// Phase 1: legacy + HybridTx allowed (after HybridForkBlock)
+	// Phase 2: legacy + HybridTx + PQCTx allowed (after MandatoryHybridBlock)
+	// Phase 3: PQCTx only (after PQCOnlyForkBlock)
+	if opts.Config.PQC != nil {
+		blockNum := head.Number
+		if opts.Config.PQC.PQCOnlyForkBlock != nil && blockNum.Cmp(opts.Config.PQC.PQCOnlyForkBlock) >= 0 {
+			// Phase 3: only PQCTx allowed
+			if tx.Type() != types.PQCTxType {
+				return fmt.Errorf("%w: type %d rejected, pool in PQC-only phase", core.ErrTxTypeNotSupported, tx.Type())
+			}
+		} else if opts.Config.PQC.MandatoryHybridBlock != nil && blockNum.Cmp(opts.Config.PQC.MandatoryHybridBlock) >= 0 {
+			// Phase 2: reject legacy TXs, allow HybridTx and PQCTx
+			if tx.Type() == types.LegacyTxType {
+				return fmt.Errorf("%w: type %d rejected, legacy TX not allowed after mandatory hybrid block", core.ErrTxTypeNotSupported, tx.Type())
+			}
+			if tx.Type() != types.HybridTxType && tx.Type() != types.PQCTxType {
+				return fmt.Errorf("%w: type %d rejected, only Hybrid/PQC TXs allowed in phase 2", core.ErrTxTypeNotSupported, tx.Type())
+			}
+		} else if opts.Config.PQC.HybridForkBlock != nil && blockNum.Cmp(opts.Config.PQC.HybridForkBlock) >= 0 {
+			// Phase 1: allow legacy and HybridTx only, reject PQCTx
+			if tx.Type() == types.PQCTxType {
+				return fmt.Errorf("%w: type %d rejected, PQCTx not allowed before mandatory hybrid block", core.ErrTxTypeNotSupported, tx.Type())
+			}
+		}
+	}
 	// Check whether the init code size has been exceeded
 	if tx.To() == nil {
 		if err := vm.CheckMaxInitCodeSize(&rules, uint64(len(tx.Data()))); err != nil {
@@ -261,6 +288,12 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 	next := opts.State.GetNonce(from)
 	if next > tx.Nonce() {
 		return fmt.Errorf("%w: next nonce %v, tx nonce %v", core.ErrNonceTooLow, next, tx.Nonce())
+	}
+	// PQC phase 2+: first TX from an account must use full public key mode
+	if tx.Type() == types.PQCTxType && next == tx.Nonce() {
+		if mode, ok := tx.PQCPubKeyMode(); ok && mode != types.PubKeyModeFull {
+			return fmt.Errorf("first PQC transaction from account must use full public key mode, got mode %d", mode)
+		}
 	}
 	// Ensure the transaction doesn't produce a nonce gap in pools that do not
 	// support arbitrary orderings

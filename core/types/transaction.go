@@ -569,6 +569,16 @@ func (tx *Transaction) SetCodeAuthorities() []common.Address {
 	return auths
 }
 
+// PQCPubKeyMode returns the PubKeyMode for PQCTx transactions.
+// Returns (mode, true) for PQCTx, or (0, false) for other types.
+func (tx *Transaction) PQCPubKeyMode() (uint8, bool) {
+	pqcTx, ok := tx.inner.(*PQCTx)
+	if !ok {
+		return 0, false
+	}
+	return pqcTx.PubKeyMode, true
+}
+
 // SetTime sets the decoding time of a transaction. This is used by tests to set
 // arbitrary times and by persistent transaction pools when loading old txs from
 // disk.

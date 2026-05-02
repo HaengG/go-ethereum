@@ -503,6 +503,12 @@ func (p *PoA2) verifyPQCSeal(snap *Snapshot, header *types.Header) error {
 	signer := pqc.PubkeyToAddress(pubKey)
 	emergency := snap.isEmergency()
 
+	// Store the extracted public key in ValidatorPubKeys map for later use
+	if snap.ValidatorPubKeys == nil {
+		snap.ValidatorPubKeys = make(map[common.Address][]byte)
+	}
+	snap.ValidatorPubKeys[signer] = common.CopyBytes(pubKey)
+
 	if !emergency && header.Difficulty.Cmp(emergencyDifficulty) == 0 && isEmergencyHeader(header.Extra) {
 		if _, standby := snap.Standbys[signer]; standby {
 			emergency = true

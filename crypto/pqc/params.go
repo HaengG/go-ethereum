@@ -16,12 +16,10 @@ const (
 
 // DSA profile name constants.
 const (
-	// ProfileConsensus targets k=3,l=3 (~896B pubkey, ~1640B sig).
-	// Proxy until circl fork: mldsa44 (1312B pubkey, 2420B sig).
+	// ProfileConsensus uses k=3, l=3 (992B pubkey, 1823B sig).
 	ProfileConsensus = "PC-DSA-Consensus"
 
-	// ProfileStandard targets k=5,l=4 (~1568B pubkey, ~2700B sig).
-	// Proxy until circl fork: mldsa65 (1952B pubkey, 3309B sig).
+	// ProfileStandard uses k=5, l=4 (1632B pubkey, 2673B sig).
 	ProfileStandard = "PC-DSA-Standard"
 )
 
@@ -40,8 +38,7 @@ type DSAProfile struct {
 	SignatureSize  int
 	SecurityBits  int // classical security estimate (bits)
 	QuantumBits   int // quantum security estimate (bits)
-	// proxyImpl is the circl package used until custom parameters land.
-	// Swapped to the circl-fork impl in Phase 1-B without touching call sites.
+	// proxyImpl names the backing ML-DSA package ("mldsa33" or "mldsa54").
 	proxyImpl string
 }
 
@@ -58,24 +55,21 @@ type KEMProfile struct {
 }
 
 // DSAProfiles is the registry of all known DSA profiles.
-// Size fields reflect the current proxy implementation; they will shrink
-// once Phase 1-B (circl fork) replaces the proxy.
+// Sizes are the actual values of the custom PC-DSA parameter sets (Phase 1-B).
 var DSAProfiles = map[string]DSAProfile{
 	ProfileConsensus: {
 		Name: ProfileConsensus,
-		// Proxy (mldsa44): 1312B pk / 2560B sk / 2420B sig
-		// Target (k=3,l=3): ~896B pk / ~1728B sk / ~1640B sig
-		PublicKeySize: 1312, SecretKeySize: 2560, SignatureSize: 2420,
+		// PC-DSA-Consensus (k=3,l=3): smaller than ML-DSA-44 (k=4,l=4)
+		PublicKeySize: 992, SecretKeySize: 1952, SignatureSize: 1823,
 		SecurityBits: 128, QuantumBits: 85,
-		proxyImpl: "mldsa44",
+		proxyImpl: "mldsa33",
 	},
 	ProfileStandard: {
 		Name: ProfileStandard,
-		// Proxy (mldsa65): 1952B pk / 4032B sk / 3309B sig
-		// Target (k=5,l=4): ~1568B pk / ~3200B sk / ~2700B sig
-		PublicKeySize: 1952, SecretKeySize: 4032, SignatureSize: 3309,
+		// PC-DSA-Standard (k=5,l=4): between ML-DSA-44 and ML-DSA-65
+		PublicKeySize: 1632, SecretKeySize: 3360, SignatureSize: 2673,
 		SecurityBits: 192, QuantumBits: 128,
-		proxyImpl: "mldsa65",
+		proxyImpl: "mldsa54",
 	},
 }
 

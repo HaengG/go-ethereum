@@ -5,16 +5,16 @@ import (
 	"errors"
 	"fmt"
 
-	mldsa44 "github.com/cloudflare/circl/sign/mldsa/mldsa44"
-	mldsa65 "github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	"github.com/ethereum/go-ethereum/crypto/pqc/mldsa/mldsa33"
+	"github.com/ethereum/go-ethereum/crypto/pqc/mldsa/mldsa54"
 )
 
 // DSA errors.
 var (
-	ErrUnknownProfile      = errors.New("pqc: unknown DSA profile")
-	ErrInvalidPublicKey    = errors.New("pqc: invalid public key size")
-	ErrInvalidSecretKey    = errors.New("pqc: invalid secret key size")
-	ErrInvalidSignature    = errors.New("pqc: invalid signature size")
+	ErrUnknownProfile   = errors.New("pqc: unknown DSA profile")
+	ErrInvalidPublicKey = errors.New("pqc: invalid public key size")
+	ErrInvalidSecretKey = errors.New("pqc: invalid secret key size")
+	ErrInvalidSignature = errors.New("pqc: invalid signature size")
 )
 
 // DSAKeyGen generates a keypair for the named DSA profile.
@@ -24,16 +24,16 @@ func DSAKeyGen(profile string) (pubKey, secKey []byte, err error) {
 		return nil, nil, fmt.Errorf("%w: %q", ErrUnknownProfile, profile)
 	}
 	switch p.proxyImpl {
-	case "mldsa44":
-		pk, sk, e := mldsa44.GenerateKey(rand.Reader)
+	case "mldsa33":
+		pk, sk, e := mldsa33.GenerateKey(rand.Reader)
 		if e != nil {
-			return nil, nil, fmt.Errorf("pqc: mldsa44 keygen: %w", e)
+			return nil, nil, fmt.Errorf("pqc: mldsa33 keygen: %w", e)
 		}
 		return pk.Bytes(), sk.Bytes(), nil
-	case "mldsa65":
-		pk, sk, e := mldsa65.GenerateKey(rand.Reader)
+	case "mldsa54":
+		pk, sk, e := mldsa54.GenerateKey(rand.Reader)
 		if e != nil {
-			return nil, nil, fmt.Errorf("pqc: mldsa65 keygen: %w", e)
+			return nil, nil, fmt.Errorf("pqc: mldsa54 keygen: %w", e)
 		}
 		return pk.Bytes(), sk.Bytes(), nil
 	}
@@ -41,7 +41,6 @@ func DSAKeyGen(profile string) (pubKey, secKey []byte, err error) {
 }
 
 // DSAKeyGenFromSeed derives a deterministic keypair from a 32-byte seed.
-// Used by EpochKeyManager to produce per-epoch signing keys.
 func DSAKeyGenFromSeed(profile string, seed []byte) (pubKey, secKey []byte, err error) {
 	p, ok := DSAProfiles[profile]
 	if !ok {
@@ -51,22 +50,21 @@ func DSAKeyGenFromSeed(profile string, seed []byte) (pubKey, secKey []byte, err 
 		return nil, nil, errors.New("pqc: seed must be at least 32 bytes")
 	}
 	switch p.proxyImpl {
-	case "mldsa44":
-		var s [mldsa44.SeedSize]byte
+	case "mldsa33":
+		var s [mldsa33.SeedSize]byte
 		copy(s[:], seed)
-		pk, sk := mldsa44.NewKeyFromSeed(&s)
+		pk, sk := mldsa33.NewKeyFromSeed(&s)
 		return pk.Bytes(), sk.Bytes(), nil
-	case "mldsa65":
-		var s [mldsa65.SeedSize]byte
+	case "mldsa54":
+		var s [mldsa54.SeedSize]byte
 		copy(s[:], seed)
-		pk, sk := mldsa65.NewKeyFromSeed(&s)
+		pk, sk := mldsa54.NewKeyFromSeed(&s)
 		return pk.Bytes(), sk.Bytes(), nil
 	}
 	return nil, nil, fmt.Errorf("pqc: unhandled proxy impl %q", p.proxyImpl)
 }
 
 // DSASign signs message with secKey under the named profile.
-// Signing is deterministic (randomized=false, ctx=nil).
 func DSASign(profile string, secKey, message []byte) ([]byte, error) {
 	p, ok := DSAProfiles[profile]
 	if !ok {
@@ -76,24 +74,24 @@ func DSASign(profile string, secKey, message []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: got %d want %d", ErrInvalidSecretKey, len(secKey), p.SecretKeySize)
 	}
 	switch p.proxyImpl {
-	case "mldsa44":
-		var sk mldsa44.PrivateKey
+	case "mldsa33":
+		var sk mldsa33.PrivateKey
 		if err := sk.UnmarshalBinary(secKey); err != nil {
-			return nil, fmt.Errorf("pqc: mldsa44 unpack sk: %w", err)
+			return nil, fmt.Errorf("pqc: mldsa33 unpack sk: %w", err)
 		}
-		sig := make([]byte, mldsa44.SignatureSize)
-		if err := mldsa44.SignTo(&sk, message, nil, false, sig); err != nil {
-			return nil, fmt.Errorf("pqc: mldsa44 sign: %w", err)
+		sig := make([]byte, mldsa33.SignatureSize)
+		if err := mldsa33.SignTo(&sk, message, nil, false, sig); err != nil {
+			return nil, fmt.Errorf("pqc: mldsa33 sign: %w", err)
 		}
 		return sig, nil
-	case "mldsa65":
-		var sk mldsa65.PrivateKey
+	case "mldsa54":
+		var sk mldsa54.PrivateKey
 		if err := sk.UnmarshalBinary(secKey); err != nil {
-			return nil, fmt.Errorf("pqc: mldsa65 unpack sk: %w", err)
+			return nil, fmt.Errorf("pqc: mldsa54 unpack sk: %w", err)
 		}
-		sig := make([]byte, mldsa65.SignatureSize)
-		if err := mldsa65.SignTo(&sk, message, nil, false, sig); err != nil {
-			return nil, fmt.Errorf("pqc: mldsa65 sign: %w", err)
+		sig := make([]byte, mldsa54.SignatureSize)
+		if err := mldsa54.SignTo(&sk, message, nil, false, sig); err != nil {
+			return nil, fmt.Errorf("pqc: mldsa54 sign: %w", err)
 		}
 		return sig, nil
 	}
@@ -110,18 +108,18 @@ func DSAVerify(profile string, pubKey, message, sig []byte) bool {
 		return false
 	}
 	switch p.proxyImpl {
-	case "mldsa44":
-		var pk mldsa44.PublicKey
+	case "mldsa33":
+		var pk mldsa33.PublicKey
 		if err := pk.UnmarshalBinary(pubKey); err != nil {
 			return false
 		}
-		return mldsa44.Verify(&pk, message, nil, sig)
-	case "mldsa65":
-		var pk mldsa65.PublicKey
+		return mldsa33.Verify(&pk, message, nil, sig)
+	case "mldsa54":
+		var pk mldsa54.PublicKey
 		if err := pk.UnmarshalBinary(pubKey); err != nil {
 			return false
 		}
-		return mldsa65.Verify(&pk, message, nil, sig)
+		return mldsa54.Verify(&pk, message, nil, sig)
 	}
 	return false
 }
@@ -136,18 +134,18 @@ func DSAPublicFromSecret(profile string, secKey []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: got %d want %d", ErrInvalidSecretKey, len(secKey), p.SecretKeySize)
 	}
 	switch p.proxyImpl {
-	case "mldsa44":
-		var sk mldsa44.PrivateKey
+	case "mldsa33":
+		var sk mldsa33.PrivateKey
 		if err := sk.UnmarshalBinary(secKey); err != nil {
 			return nil, err
 		}
-		return sk.Public().(*mldsa44.PublicKey).Bytes(), nil
-	case "mldsa65":
-		var sk mldsa65.PrivateKey
+		return sk.Public().(*mldsa33.PublicKey).Bytes(), nil
+	case "mldsa54":
+		var sk mldsa54.PrivateKey
 		if err := sk.UnmarshalBinary(secKey); err != nil {
 			return nil, err
 		}
-		return sk.Public().(*mldsa65.PublicKey).Bytes(), nil
+		return sk.Public().(*mldsa54.PublicKey).Bytes(), nil
 	}
 	return nil, fmt.Errorf("pqc: unhandled proxy impl %q", p.proxyImpl)
 }

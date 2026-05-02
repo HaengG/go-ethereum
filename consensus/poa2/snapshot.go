@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
+	pqc "github.com/ethereum/go-ethereum/crypto/pqc"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -39,9 +40,14 @@ type Snapshot struct {
 	LastActive    map[common.Address]uint64        `json:"lastActive"`    // Block# of last block produced
 	InactiveCount map[common.Address]uint64        `json:"inactiveCount"` // Consecutive missed blocks
 
+	// PQC: maps validator address → current ML-DSA public key (TierConsensus).
+	// Populated as validators produce blocks; preserved across epochs.
+	// Hex-encoded in JSON to survive marshal/unmarshal of []byte.
+	ValidatorPubKeys map[common.Address][]byte `json:"validatorPubKeys"`
+
 	// Standby→Active transition voting
-	TransitionVotes []*TransitionVote              `json:"transitionVotes"` // Pending transition votes
-	TransitionTally map[common.Address]TransTally  `json:"transitionTally"` // Tallies by target address
+	TransitionVotes []*TransitionVote             `json:"transitionVotes"` // Pending transition votes
+	TransitionTally map[common.Address]TransTally `json:"transitionTally"` // Tallies by target address
 }
 
 // Vote represents a Clique-style add/remove signer vote.
@@ -61,18 +67,19 @@ type Tally struct {
 // newSnapshot creates a genesis or checkpoint snapshot with the provided validator entries.
 func newSnapshot(config *params.PoA2Config, sigcache *sigLRU, number uint64, hash common.Hash, validators []ValidatorEntry) *Snapshot {
 	snap := &Snapshot{
-		config:          config,
-		sigcache:        sigcache,
-		Number:          number,
-		Hash:            hash,
-		Signers:         make(map[common.Address]struct{}),
-		Recents:         make(map[uint64]common.Address),
-		Tally:           make(map[common.Address]Tally),
-		Roles:           make(map[common.Address]ValidatorRole),
-		Standbys:        make(map[common.Address]struct{}),
-		LastActive:      make(map[common.Address]uint64),
-		InactiveCount:   make(map[common.Address]uint64),
-		TransitionTally: make(map[common.Address]TransTally),
+		config:           config,
+		sigcache:         sigcache,
+		Number:           number,
+		Hash:             hash,
+		Signers:          make(map[common.Address]struct{}),
+		Recents:          make(map[uint64]common.Address),
+		Tally:            make(map[common.Address]Tally),
+		Roles:            make(map[common.Address]ValidatorRole),
+		Standbys:         make(map[common.Address]struct{}),
+		LastActive:       make(map[common.Address]uint64),
+		InactiveCount:    make(map[common.Address]uint64),
+		ValidatorPubKeys: make(map[common.Address][]byte),
+		TransitionTally:  make(map[common.Address]TransTally),
 	}
 	for _, v := range validators {
 		snap.Roles[v.Address] = v.Role
@@ -99,6 +106,9 @@ func loadSnapshot(config *params.PoA2Config, sigcache *sigLRU, db ethdb.Database
 	}
 	snap.config = config
 	snap.sigcache = sigcache
+	if snap.ValidatorPubKeys == nil {
+		snap.ValidatorPubKeys = make(map[common.Address][]byte)
+	}
 	return snap, nil
 }
 
@@ -128,6 +138,10 @@ func (s *Snapshot) copy() *Snapshot {
 		InactiveCount:   maps.Clone(s.InactiveCount),
 		TransitionVotes: slices.Clone(s.TransitionVotes),
 		TransitionTally: maps.Clone(s.TransitionTally),
+		ValidatorPubKeys: make(map[common.Address][]byte, len(s.ValidatorPubKeys)),
+	}
+	for addr, pk := range s.ValidatorPubKeys {
+		cpy.ValidatorPubKeys[addr] = common.CopyBytes(pk)
 	}
 	return cpy
 }
@@ -229,9 +243,22 @@ func (s *Snapshot) apply(headers []*types.Header) (*Snapshot, error) {
 		}
 
 		// ── Recover signer from header signature ─────────────────────────────
-		signer, err := ecrecover(header, snap.sigcache)
-		if err != nil {
-			return nil, err
+		var signer common.Address
+		if isPQCSeal(header.Extra) {
+			// PQC block: signer address derived from the embedded ML-DSA public key.
+			// Signature was already verified in verifySeal; we just need the address.
+			pubKey, _, err := ExtractPQCSeal(header.Extra)
+			if err != nil {
+				return nil, err
+			}
+			signer = pqc.PubkeyToAddress(pubKey)
+			snap.ValidatorPubKeys[signer] = common.CopyBytes(pubKey)
+		} else {
+			var err error
+			signer, err = ecrecover(header, snap.sigcache)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		// Allow standby signers during emergency mode.

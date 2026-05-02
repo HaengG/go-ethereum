@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/keccak"
+	pqc "github.com/ethereum/go-ethereum/crypto/pqc"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
@@ -71,10 +72,17 @@ type PoA2 struct {
 	signatures *sigLRU
 
 	proposals map[common.Address]bool // pending Clique-style add/remove proposals
-	signer    common.Address          // address of the signing key
-	signFn    SignerFn                // signing function set by Authorize()
-	sam           *SAMController    // SAM+ auto-mining controller (nil if disabled)
-	peerCountFn   PeerCountFn      // returns connected peer count (nil → skip check)
+	signer    common.Address          // address of the ECDSA signing key
+	signFn    SignerFn                // ECDSA signing function set by Authorize()
+
+	// PQC signing fields (set by AuthorizeMLDSA; nil/zero in ECDSA mode)
+	pqcSecKey []byte          // ML-DSA TierConsensus secret key
+	pqcPubKey []byte          // corresponding public key
+	pqcSigner common.Address  // pqc.PubkeyToAddress(pqcPubKey)
+	pqcCAL    pqc.TieredCAL   // PQC operations (defaults to pqc.Default)
+
+	sam              *SAMController    // SAM+ auto-mining controller (nil if disabled)
+	peerCountFn      PeerCountFn       // returns connected peer count (nil → skip check)
 	blockBroadcastFn func(*types.Block) // broadcasts sealed block to peers
 
 	closeCh chan struct{}  // closed by Close() to stop background goroutines
@@ -138,7 +146,7 @@ func New(config *params.PoA2Config, db ethdb.Database) *PoA2 {
 	return p
 }
 
-// Authorize injects the signing key into the engine so it can seal blocks.
+// Authorize injects the ECDSA signing key into the engine so it can seal blocks.
 func (p *PoA2) Authorize(signer common.Address, signFn SignerFn) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -146,9 +154,56 @@ func (p *PoA2) Authorize(signer common.Address, signFn SignerFn) {
 	p.signFn = signFn
 }
 
+// AuthorizeMLDSA puts the engine in PQC mode.
+// It derives the public key and validator address from secKey, then stores
+// them so Seal() can produce ML-DSA-sealed blocks and verifySeal() can
+// accept them.  cal defaults to pqc.Default if nil.
+func (p *PoA2) AuthorizeMLDSA(secKey []byte, cal pqc.TieredCAL) error {
+	if cal == nil {
+		cal = pqc.Default
+	}
+	pubKey, err := cal.DSAPublicFromSecret(pqc.TierConsensus, secKey)
+	if err != nil {
+		return fmt.Errorf("poa2: derive pqc pubkey: %w", err)
+	}
+	addr := pqc.PubkeyToAddress(pubKey)
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	p.pqcSecKey = make([]byte, len(secKey))
+	copy(p.pqcSecKey, secKey)
+	p.pqcPubKey = pubKey
+	p.pqcSigner = addr
+	p.pqcCAL = cal
+	return nil
+}
+
+// isPQCMode reports whether the engine is in ML-DSA sealing mode.
+func (p *PoA2) isPQCMode() bool {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	return len(p.pqcSecKey) > 0
+}
+
+// activeSigner returns the current sealing address (PQC or ECDSA).
+func (p *PoA2) activeSigner() common.Address {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	if len(p.pqcSecKey) > 0 {
+		return p.pqcSigner
+	}
+	return p.signer
+}
+
 // Author implements consensus.Engine: recovers the validator address from the
 // signature in the header's extra-data.
 func (p *PoA2) Author(header *types.Header) (common.Address, error) {
+	if isPQCSeal(header.Extra) {
+		pubKey, _, err := ExtractPQCSeal(header.Extra)
+		if err != nil {
+			return common.Address{}, err
+		}
+		return pqc.PubkeyToAddress(pubKey), nil
+	}
 	return ecrecover(header, p.signatures)
 }
 
@@ -321,9 +376,16 @@ func (p *PoA2) verifyCascadingFields(chain consensus.ChainHeaderReader, header *
 		for _, addr := range standbys {
 			expected = append(expected, ValidatorEntry{Address: addr, Role: RoleStandby})
 		}
-		want := EncodeEpochExtra(header.Extra[:extraVanity], expected)
-		want = want[:len(want)-extraSeal] // strip seal placeholder for comparison
-		have := header.Extra[extraVanity : len(header.Extra)-extraSeal]
+		sealSize := detectSealSize(header.Extra)
+		var want []byte
+		if sealSize == pqcConsensusSealSize {
+			want = EncodeEpochExtraPQC(header.Extra[:extraVanity], expected)
+			want = want[:len(want)-pqcConsensusSealSize]
+		} else {
+			want = EncodeEpochExtra(header.Extra[:extraVanity], expected)
+			want = want[:len(want)-extraSeal]
+		}
+		have := header.Extra[extraVanity : len(header.Extra)-sealSize]
 		if !bytes.Equal(have, want[extraVanity:]) {
 			return errMismatchingCheckpointValidators
 		}
@@ -337,6 +399,11 @@ func (p *PoA2) verifySeal(snap *Snapshot, header *types.Header) error {
 	number := header.Number.Uint64()
 	if number == 0 {
 		return errUnknownBlock
+	}
+
+	// Dispatch to PQC verification when the block carries an ML-DSA seal.
+	if isPQCSeal(header.Extra) {
+		return p.verifyPQCSeal(snap, header)
 	}
 
 	signer, err := ecrecover(header, p.signatures)
@@ -414,6 +481,121 @@ func (p *PoA2) verifySeal(snap *Snapshot, header *types.Header) error {
 	return nil
 }
 
+// verifyPQCSeal verifies an ML-DSA-sealed block header and checks sealer eligibility.
+func (p *PoA2) verifyPQCSeal(snap *Snapshot, header *types.Header) error {
+	number := header.Number.Uint64()
+
+	pubKey, sig, err := ExtractPQCSeal(header.Extra)
+	if err != nil {
+		return err
+	}
+
+	// Verify the ML-DSA signature.
+	sealHash := PQCSealHash(header)
+	cal := p.pqcCAL
+	if cal == nil {
+		cal = pqc.Default
+	}
+	if !cal.DSAVerify(pqc.TierConsensus, pubKey, sealHash.Bytes(), sig) {
+		return errInvalidPQCSeal
+	}
+
+	signer := pqc.PubkeyToAddress(pubKey)
+	emergency := snap.isEmergency()
+
+	if !emergency && header.Difficulty.Cmp(emergencyDifficulty) == 0 && isEmergencyHeader(header.Extra) {
+		if _, standby := snap.Standbys[signer]; standby {
+			emergency = true
+		}
+	}
+
+	if _, active := snap.Signers[signer]; !active {
+		if !emergency {
+			return errUnauthorizedSigner
+		}
+		if _, standby := snap.Standbys[signer]; !standby {
+			return errUnauthorizedSigner
+		}
+	}
+
+	// Spam-protection (same logic as ECDSA path).
+	if !emergency {
+		p.lock.RLock()
+		solo := p.soloMode
+		p.lock.RUnlock()
+		if !solo {
+			hasOtherRecent := false
+			for _, addr := range snap.Recents {
+				if addr != signer {
+					hasOtherRecent = true
+					break
+				}
+			}
+			if hasOtherRecent {
+				for seen, recent := range snap.Recents {
+					if recent == signer {
+						if limit := uint64(len(snap.Signers)/2 + 1); seen > number-limit {
+							return errRecentlySigned
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Difficulty check.
+	if emergency {
+		if header.Difficulty.Cmp(emergencyDifficulty) != 0 {
+			return errWrongDifficulty
+		}
+	} else {
+		inturn := snap.inturn(number, signer)
+		if inturn && header.Difficulty.Cmp(diffInTurn) != 0 {
+			return errWrongDifficulty
+		}
+		if !inturn && header.Difficulty.Cmp(diffNoTurn) != 0 {
+			return errWrongDifficulty
+		}
+	}
+	return nil
+}
+
+// PQCSealHash returns the hash of a block header for ML-DSA signing
+// (strips the entire PQC seal — pubkey+sig — from the extra-data tail).
+func PQCSealHash(header *types.Header) (hash common.Hash) {
+	hasher := keccak.NewLegacyKeccak256()
+	encodePQCSigHeader(hasher, header)
+	hasher.(crypto.KeccakState).Read(hash[:])
+	return hash
+}
+
+// encodePQCSigHeader RLP-encodes the header stripping the PQC seal bytes from Extra.
+func encodePQCSigHeader(w io.Writer, header *types.Header) {
+	enc := []interface{}{
+		header.ParentHash,
+		header.UncleHash,
+		header.Coinbase,
+		header.Root,
+		header.TxHash,
+		header.ReceiptHash,
+		header.Bloom,
+		header.Difficulty,
+		header.Number,
+		header.GasLimit,
+		header.GasUsed,
+		header.Time,
+		header.Extra[:len(header.Extra)-pqcConsensusSealSize],
+		header.MixDigest,
+		header.Nonce,
+	}
+	if header.BaseFee != nil {
+		enc = append(enc, header.BaseFee)
+	}
+	if err := rlp.Encode(w, enc); err != nil {
+		panic("poa2: can't encode pqc: " + err.Error())
+	}
+}
+
 // Prepare implements consensus.Engine: initialises all consensus-specific
 // fields of a new block header.
 func (p *PoA2) Prepare(chain consensus.ChainHeaderReader, header *types.Header) error {
@@ -426,9 +608,7 @@ func (p *PoA2) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 		return err
 	}
 
-	p.lock.RLock()
-	signer := p.signer
-	p.lock.RUnlock()
+	signer := p.activeSigner()
 
 	// Determine emergency state: snapshot-based OR time-based (chain stall).
 	// Guard: skip time-based check on young chains to avoid genesis false positive.
@@ -497,11 +677,18 @@ func (p *PoA2) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 	}
 
 	if number%p.config.Epoch == 0 {
-		// Epoch block: embed full validator set
 		entries := buildValidatorEntries(snap)
-		header.Extra = EncodeEpochExtra(vanity, entries)
+		if p.isPQCMode() {
+			header.Extra = EncodeEpochExtraPQC(vanity, entries)
+		} else {
+			header.Extra = EncodeEpochExtra(vanity, entries)
+		}
 	} else {
-		header.Extra = EncodeNonEpochExtra(vanity)
+		if p.isPQCMode() {
+			header.Extra = EncodeNonEpochExtraPQC(vanity)
+		} else {
+			header.Extra = EncodeNonEpochExtra(vanity)
+		}
 	}
 
 	// MixDigest encodes the target validator address for transition vote blocks;
@@ -562,16 +749,28 @@ func (p *PoA2) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 		return errUnknownBlock
 	}
 
+	// Resolve signer address and check for PQC mode.
 	p.lock.RLock()
-	signer := p.signer
+	pqcSecKey := p.pqcSecKey
+	pqcPubKey := p.pqcPubKey
+	pqcSigner := p.pqcSigner
+	ecdsaSigner := p.signer
 	signFn := p.signFn
+	cal := p.pqcCAL
 	p.lock.RUnlock()
 
-	if signer == (common.Address{}) {
-		return errMissingSignerFn
-	}
-	if signFn == nil {
-		return errMissingSignerFn
+	pqcMode := len(pqcSecKey) > 0
+	var signer common.Address
+	if pqcMode {
+		signer = pqcSigner
+		if cal == nil {
+			cal = pqc.Default
+		}
+	} else {
+		signer = ecdsaSigner
+		if signer == (common.Address{}) || signFn == nil {
+			return errMissingSignerFn
+		}
 	}
 
 	snap, err := p.snapshot(chain, number-1, header.ParentHash, nil)
@@ -581,12 +780,6 @@ func (p *PoA2) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 
 	emergency := snap.isEmergency()
 
-	// Time-based emergency: if the chain has been stalled for
-	// inactivityThreshold × period seconds, allow standby validators to seal.
-	// This mirrors the detection in sealingLoop and breaks the deadlock when
-	// all active validators are down and no new blocks increment InactiveCount.
-	// Guard: skip on very young chains (height < inactivityThreshold) to avoid
-	// false positives during genesis bootstrap where chainAge is large.
 	if !emergency && number > uint64(p.config.InactivityThreshold) {
 		if _, isStandby := snap.Standbys[signer]; isStandby {
 			threshold := p.config.InactivityThreshold
@@ -604,7 +797,7 @@ func (p *PoA2) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 		}
 	}
 
-	// Verify the signer is eligible to seal this block
+	// Verify the signer is eligible to seal this block.
 	if _, active := snap.Signers[signer]; !active {
 		if !emergency {
 			return errNotActiveValidator
@@ -614,10 +807,7 @@ func (p *PoA2) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 		}
 	}
 
-	// Spam protection: return immediately so the sealing loop can handle back-off.
-	// Skip when:
-	//   (a) no other validator appears in the recent window — bootstrap / solo-recovery
-	//   (b) soloMode is active — we already waited one full period with no peer sealing
+	// Spam protection.
 	if !emergency {
 		p.lock.RLock()
 		solo := p.soloMode
@@ -644,15 +834,28 @@ func (p *PoA2) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 		}
 	}
 
-	// Sign the block
-	sealHash := SealHash(header).Bytes()
-	sig, err := signFn(accounts.Account{Address: signer}, accounts.MimetypeClique, sealHash)
-	if err != nil {
-		return err
+	// ── Sign the block ────────────────────────────────────────────────────────
+	if pqcMode {
+		// ML-DSA path: sign with TierConsensus key and embed pubkey+sig.
+		sealHash := PQCSealHash(header)
+		sig, err := cal.DSASign(pqc.TierConsensus, pqcSecKey, sealHash.Bytes())
+		if err != nil {
+			return fmt.Errorf("poa2: pqc seal: %w", err)
+		}
+		sealed, err := SealIntoPQCExtra(header.Extra, pqcPubKey, sig)
+		if err != nil {
+			return fmt.Errorf("poa2: embed pqc seal: %w", err)
+		}
+		header.Extra = sealed
+	} else {
+		// ECDSA path (legacy).
+		sealHash := SealHash(header).Bytes()
+		sig, err := signFn(accounts.Account{Address: signer}, accounts.MimetypeClique, sealHash)
+		if err != nil {
+			return err
+		}
+		header.Extra = SealIntoExtra(header.Extra, sig)
 	}
-
-	// Embed the signature into extra-data
-	header.Extra = SealIntoExtra(header.Extra, sig)
 
 	// Send the sealed block
 	select {

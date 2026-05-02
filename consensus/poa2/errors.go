@@ -45,4 +45,7 @@ var (
 	errTransitionReplacementNotStandby = errors.New("transition vote replacement is not a standby validator")
 
 	errMissingSignerFn = errors.New("signer function not set; call Authorize first")
+
+	errInvalidPQCSeal   = errors.New("invalid PQC (ML-DSA) block seal")
+	errMissingMLDSAKey  = errors.New("ML-DSA signing key not set; call AuthorizeMLDSA first")
 )

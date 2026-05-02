@@ -492,6 +492,21 @@ type ChainConfig struct {
 	Clique             *CliqueConfig       `json:"clique,omitempty"`
 	PoA2               *PoA2Config         `json:"poa2,omitempty"`
 	BlobScheduleConfig *BlobScheduleConfig `json:"blobSchedule,omitempty"`
+
+	// PQC post-quantum cryptography configuration (PureChain extension).
+	PQC *PQCConfig `json:"pqcConfig,omitempty"`
+}
+
+// PQCConfig holds the post-quantum cryptography settings for PureChain.
+type PQCConfig struct {
+	ConsensusDSAProfile  string   `json:"consensusDsaProfile"`          // default: "PC-DSA-Consensus"
+	TxDSAProfile         string   `json:"txDsaProfile"`                 // default: "PC-DSA-Standard"
+	KEMProfile           string   `json:"kemProfile"`                   // default: "PC-KEM-Session"
+	HybridForkBlock      *big.Int `json:"hybridForkBlock,omitempty"`
+	MandatoryHybridBlock *big.Int `json:"mandatoryHybridBlock,omitempty"`
+	PQCOnlyForkBlock     *big.Int `json:"pqcOnlyForkBlock,omitempty"`
+	EpochKeyRefresh      bool     `json:"epochKeyRefresh"`
+	EpochLength          uint64   `json:"epochLength"`
 }
 
 // EthashConfig is the consensus engine configs for proof-of-work based sealing.

@@ -50,6 +50,9 @@ const (
 	DynamicFeeTxType = 0x02
 	BlobTxType       = 0x03
 	SetCodeTxType    = 0x04
+	// PureChain PQC transaction types (EIP-2718 extension).
+	PQCTxType    = 0x05 // ML-DSA only (PC-DSA-Standard), no ecrecover
+	HybridTxType = 0x06 // ECDSA + ML-DSA, backward-compatible migration
 )
 
 // Transaction is an Ethereum transaction.
@@ -212,6 +215,10 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 		inner = new(BlobTx)
 	case SetCodeTxType:
 		inner = new(SetCodeTx)
+	case PQCTxType:
+		inner = new(PQCTx)
+	case HybridTxType:
+		inner = new(HybridTx)
 	default:
 		return nil, ErrTxTypeNotSupported
 	}

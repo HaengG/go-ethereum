@@ -231,6 +231,9 @@ func newModernSigner(chainID *big.Int, fork forks.Fork) Signer {
 	if fork >= forks.Prague {
 		s.txtypes.set(SetCodeTxType)
 	}
+	// PQC transaction types are always supported once registered.
+	s.txtypes.set(PQCTxType)
+	s.txtypes.set(HybridTxType)
 	return s
 }
 
@@ -258,6 +261,13 @@ func (s *modernSigner) Sender(tx *Transaction) (common.Address, error) {
 	}
 	if tt == LegacyTxType {
 		return s.legacy.Sender(tx)
+	}
+	// Delegate PQC/Hybrid TX types to their dedicated signers.
+	if tt == PQCTxType {
+		return MakePQCSigner(s.chainID).Sender(tx)
+	}
+	if tt == HybridTxType {
+		return MakeHybridSigner(s.chainID).Sender(tx)
 	}
 	if tx.ChainId().Cmp(s.chainID) != 0 {
 		return common.Address{}, fmt.Errorf("%w: have %d want %d", ErrInvalidChainId, tx.ChainId(), s.chainID)

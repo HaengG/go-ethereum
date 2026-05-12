@@ -1,0 +1,67 @@
+{
+  "config": {
+    "chainId": 1337,
+    "homesteadBlock": 0,
+    "eip150Block": 0,
+    "eip155Block": 0,
+    "eip158Block": 0,
+    "byzantiumBlock": 0,
+    "constantinopleBlock": 0,
+    "petersburgBlock": 0,
+    "istanbulBlock": 0,
+    "berlinBlock": 0,
+    "londonBlock": 0,
+    "poa2": {
+      "period": 1,
+      "epoch": 30000
+    },
+    "pqcConfig": {
+      "consensusDsaProfile": "PC-DSA-Consensus",
+      "txDsaProfile": "PC-DSA-Standard",
+      "kemProfile": "PC-KEM-Session",
+      "hybridForkBlock": 0,
+      "mandatoryHybridBlock": 0,
+      "pqcOnlyForkBlock": 999999999,
+      "epochKeyRefresh": false,
+      "epochLength": 30000
+    }
+  },
+  "difficulty": "1",
+  "gasLimit": "30000000",
+  "extradata": "0x0000000000000000000000000000000000000000000000000000000000000000de8376a093e53c080fc561e616bedacc543a3ab10100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+  "alloc": {
+    "de8376a093e53c080fc561e616bedacc543a3ab1": {
+      "balance": "100000000000000000000000000"
+    },
+    "f647b90feeec2b95a8e74d4109b7ee35651818f2": {
+      "balance": "1000000000000000000000000"
+    },
+    "84f7cac17b751d55a4fd4449082ba48b3d4f3f7d": {
+      "balance": "1000000000000000000000000"
+    },
+    "b6d808cac2a33bc99e7338bd2bdd93c79777aadd": {
+      "balance": "1000000000000000000000000"
+    },
+    "43d7a46a6b445f6e786dfce0bc9d17ba54368223": {
+      "balance": "1000000000000000000000000"
+    },
+    "edd241313070e605ada10fc37a189c895f972a9b": {
+      "balance": "1000000000000000000000000"
+    },
+    "45eee2381550300365059203e596a63d3eeca149": {
+      "balance": "1000000000000000000000000"
+    },
+    "56c3930bd61396b538853a0a8e3f017ffc080484": {
+      "balance": "1000000000000000000000000"
+    },
+    "207b6fbb320e385706957ebbab65e9200901b5d3": {
+      "balance": "1000000000000000000000000"
+    },
+    "675b18532ec1ad978dbe0a5253c86d4faf14660d": {
+      "balance": "1000000000000000000000000"
+    },
+    "ee30665084fdd6faed91beafb1ae6496526c27ca": {
+      "balance": "1000000000000000000000000"
+    }
+  }
+}

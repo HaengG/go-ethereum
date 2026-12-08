@@ -16,10 +16,10 @@ const (
 
 // DSA profile name constants.
 const (
-	// ProfileConsensus uses k=3, l=3 (992B pubkey, 1823B sig).
+	// ProfileConsensus maps to ML-DSA-44 (k=4, l=4; NIST FIPS 204 Category 2).
 	ProfileConsensus = "PC-DSA-Consensus"
 
-	// ProfileStandard uses k=5, l=4 (1632B pubkey, 2673B sig).
+	// ProfileStandard maps to ML-DSA-65 (k=6, l=5; NIST FIPS 204 Category 3).
 	ProfileStandard = "PC-DSA-Standard"
 )
 
@@ -38,7 +38,7 @@ type DSAProfile struct {
 	SignatureSize  int
 	SecurityBits  int // classical security estimate (bits)
 	QuantumBits   int // quantum security estimate (bits)
-	// proxyImpl names the backing ML-DSA package ("mldsa33" or "mldsa54").
+	// proxyImpl names the backing ML-DSA package ("mldsa44" or "mldsa65").
 	proxyImpl string
 }
 
@@ -55,21 +55,21 @@ type KEMProfile struct {
 }
 
 // DSAProfiles is the registry of all known DSA profiles.
-// Sizes are the actual values of the custom PC-DSA parameter sets (Phase 1-B).
+// Sizes match the NIST FIPS 204 ML-DSA parameter sets backing each profile.
 var DSAProfiles = map[string]DSAProfile{
 	ProfileConsensus: {
 		Name: ProfileConsensus,
-		// PC-DSA-Consensus (k=3,l=3): smaller than ML-DSA-44 (k=4,l=4)
-		PublicKeySize: 992, SecretKeySize: 1952, SignatureSize: 1823,
+		// ML-DSA-44 (k=4, l=4): NIST FIPS 204 Category 2.
+		PublicKeySize: 1312, SecretKeySize: 2560, SignatureSize: 2420,
 		SecurityBits: 128, QuantumBits: 85,
-		proxyImpl: "mldsa33",
+		proxyImpl: "mldsa44",
 	},
 	ProfileStandard: {
 		Name: ProfileStandard,
-		// PC-DSA-Standard (k=5,l=4): between ML-DSA-44 and ML-DSA-65
-		PublicKeySize: 1632, SecretKeySize: 3360, SignatureSize: 2673,
+		// ML-DSA-65 (k=6, l=5): NIST FIPS 204 Category 3.
+		PublicKeySize: 1952, SecretKeySize: 4032, SignatureSize: 3309,
 		SecurityBits: 192, QuantumBits: 128,
-		proxyImpl: "mldsa54",
+		proxyImpl: "mldsa65",
 	},
 }
 

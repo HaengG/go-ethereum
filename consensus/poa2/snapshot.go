@@ -11,8 +11,8 @@ import (
 	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/ethdb"
 	pqc "github.com/ethereum/go-ethereum/crypto/pqc"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -31,7 +31,7 @@ type Snapshot struct {
 	Recents map[uint64]common.Address   `json:"recents"` // Recent signers (spam protection)
 
 	// Clique-compatible voting
-	Votes []*Vote              `json:"votes"` // Pending votes (chronological)
+	Votes []*Vote                  `json:"votes"` // Pending votes (chronological)
 	Tally map[common.Address]Tally `json:"tally"` // Vote tallies
 
 	// PoA² extensions
@@ -124,20 +124,20 @@ func (s *Snapshot) store(db ethdb.Database) error {
 // copy returns a deep copy of the snapshot.
 func (s *Snapshot) copy() *Snapshot {
 	cpy := &Snapshot{
-		config:          s.config,
-		sigcache:        s.sigcache,
-		Number:          s.Number,
-		Hash:            s.Hash,
-		Signers:         maps.Clone(s.Signers),
-		Recents:         maps.Clone(s.Recents),
-		Votes:           slices.Clone(s.Votes),
-		Tally:           maps.Clone(s.Tally),
-		Roles:           maps.Clone(s.Roles),
-		Standbys:        maps.Clone(s.Standbys),
-		LastActive:      maps.Clone(s.LastActive),
-		InactiveCount:   maps.Clone(s.InactiveCount),
-		TransitionVotes: slices.Clone(s.TransitionVotes),
-		TransitionTally: maps.Clone(s.TransitionTally),
+		config:           s.config,
+		sigcache:         s.sigcache,
+		Number:           s.Number,
+		Hash:             s.Hash,
+		Signers:          maps.Clone(s.Signers),
+		Recents:          maps.Clone(s.Recents),
+		Votes:            slices.Clone(s.Votes),
+		Tally:            maps.Clone(s.Tally),
+		Roles:            maps.Clone(s.Roles),
+		Standbys:         maps.Clone(s.Standbys),
+		LastActive:       maps.Clone(s.LastActive),
+		InactiveCount:    maps.Clone(s.InactiveCount),
+		TransitionVotes:  slices.Clone(s.TransitionVotes),
+		TransitionTally:  maps.Clone(s.TransitionTally),
 		ValidatorPubKeys: make(map[common.Address][]byte, len(s.ValidatorPubKeys)),
 	}
 	for addr, pk := range s.ValidatorPubKeys {
@@ -267,21 +267,25 @@ func (s *Snapshot) apply(headers []*types.Header) (*Snapshot, error) {
 		// because time-based emergency detection (wall-clock stall) can produce
 		// valid emergency blocks before the snapshot's InactiveCount reaches the
 		// threshold.  This mirrors the same logic in verifySeal().
+		markerEmergency := header.Difficulty != nil &&
+			header.Difficulty.Cmp(emergencyDifficulty) == 0 &&
+			isEmergencyHeader(header.Extra)
+		_, standbySigner := snap.Standbys[signer]
+		standbyEmergency := markerEmergency && standbySigner
 		if _, active := snap.Signers[signer]; !active {
 			emergency := snap.isEmergency()
-			if !emergency && header.Difficulty != nil &&
-				header.Difficulty.Cmp(emergencyDifficulty) == 0 &&
-				isEmergencyHeader(header.Extra) {
-				if _, standby := snap.Standbys[signer]; standby {
-					emergency = true
-				}
+			if !emergency && standbyEmergency {
+				emergency = true
 			}
 			if !emergency {
 				return nil, errUnauthorizedSigner
 			}
-			if _, standby := snap.Standbys[signer]; !standby {
+			if !standbySigner {
 				return nil, errUnauthorizedSigner
 			}
+		}
+		if standbyEmergency {
+			snap.markActiveSignersInactive(number)
 		}
 		snap.Recents[number] = signer
 

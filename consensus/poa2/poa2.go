@@ -18,18 +18,18 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core"
-	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/keccak"
 	pqc "github.com/ethereum/go-ethereum/crypto/pqc"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -76,16 +76,16 @@ type PoA2 struct {
 	signFn    SignerFn                // ECDSA signing function set by Authorize()
 
 	// PQC signing fields (set by AuthorizeMLDSA; nil/zero in ECDSA mode)
-	pqcSecKey []byte          // ML-DSA TierConsensus secret key
-	pqcPubKey []byte          // corresponding public key
-	pqcSigner common.Address  // pqc.PubkeyToAddress(pqcPubKey)
-	pqcCAL    pqc.TieredCAL   // PQC operations (defaults to pqc.Default)
+	pqcSecKey []byte         // ML-DSA TierConsensus secret key
+	pqcPubKey []byte         // corresponding public key
+	pqcSigner common.Address // pqc.PubkeyToAddress(pqcPubKey)
+	pqcCAL    pqc.TieredCAL  // PQC operations (defaults to pqc.Default)
 
-	sam              *SAMController    // SAM+ auto-mining controller (nil if disabled)
-	peerCountFn      PeerCountFn       // returns connected peer count (nil → skip check)
+	sam              *SAMController     // SAM+ auto-mining controller (nil if disabled)
+	peerCountFn      PeerCountFn        // returns connected peer count (nil → skip check)
 	blockBroadcastFn func(*types.Block) // broadcasts sealed block to peers
 
-	closeCh chan struct{}  // closed by Close() to stop background goroutines
+	closeCh chan struct{} // closed by Close() to stop background goroutines
 	wg      sync.WaitGroup
 
 	// soloMode is set when errRecentlySigned fires but the chain head hasn't
@@ -619,20 +619,10 @@ func (p *PoA2) Prepare(chain consensus.ChainHeaderReader, header *types.Header) 
 	// Determine emergency state: snapshot-based OR time-based (chain stall).
 	// Guard: skip time-based check on young chains to avoid genesis false positive.
 	isEmg := snap.isEmergency()
-	if !isEmg && number > uint64(snap.config.InactivityThreshold) {
-		if _, isStandby := snap.Standbys[signer]; isStandby {
-			threshold := snap.config.InactivityThreshold
-			if threshold == 0 {
-				threshold = 10
-			}
-			parent := chain.GetHeaderByNumber(number - 1)
-			if parent != nil {
-				stallSec := threshold * snap.config.Period
-				chainAge := uint64(time.Now().Unix()) - parent.Time
-				if chainAge >= stallSec {
-					isEmg = true
-				}
-			}
+	if !isEmg {
+		parent := chain.GetHeaderByNumber(number - 1)
+		if parent != nil {
+			isEmg = snap.isTimeBasedEmergency(signer, parent.Number.Uint64(), parent.Time, uint64(time.Now().Unix()))
 		}
 	}
 
@@ -786,20 +776,10 @@ func (p *PoA2) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 
 	emergency := snap.isEmergency()
 
-	if !emergency && number > uint64(p.config.InactivityThreshold) {
-		if _, isStandby := snap.Standbys[signer]; isStandby {
-			threshold := p.config.InactivityThreshold
-			if threshold == 0 {
-				threshold = 10
-			}
-			stallSec := threshold * p.config.Period
-			parentHeader := chain.GetHeaderByHash(header.ParentHash)
-			if parentHeader != nil {
-				chainAge := uint64(time.Now().Unix()) - parentHeader.Time
-				if chainAge >= stallSec {
-					emergency = true
-				}
-			}
+	if !emergency {
+		parentHeader := chain.GetHeaderByHash(header.ParentHash)
+		if parentHeader != nil {
+			emergency = snap.isTimeBasedEmergency(signer, parentHeader.Number.Uint64(), parentHeader.Time, uint64(time.Now().Unix()))
 		}
 	}
 
@@ -921,9 +901,10 @@ func (p *PoA2) CalcDifficulty(chain consensus.ChainHeaderReader, time uint64, pa
 	if snap.isEmergency() {
 		return new(big.Int).Set(emergencyDifficulty)
 	}
-	p.lock.RLock()
-	signer := p.signer
-	p.lock.RUnlock()
+	signer := p.activeSigner()
+	if snap.isTimeBasedEmergency(signer, parent.Number.Uint64(), parent.Time, time) {
+		return new(big.Int).Set(emergencyDifficulty)
+	}
 	return calcDifficulty(snap, signer)
 }
 

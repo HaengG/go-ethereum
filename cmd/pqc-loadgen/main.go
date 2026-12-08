@@ -3,12 +3,16 @@ package main
 import (
 	"context"
 	"crypto/ecdsa"
+	"encoding/csv"
 	"encoding/hex"
 	"flag"
 	"fmt"
 	"log"
 	"math"
 	"math/big"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,15 +48,53 @@ const (
 	defaultDuration = 30
 )
 
+var iotjCSVColumns = []string{
+	"run_id",
+	"workload_id",
+	"mode",
+	"batch_size",
+	"gateway_count",
+	"event_size",
+	"target_events_per_sec",
+	"submitted_events",
+	"submitted_txs",
+	"committed_events",
+	"committed_txs",
+	"rejected_events",
+	"avg_latency_ms",
+	"p50_latency_ms",
+	"p95_latency_ms",
+	"p99_latency_ms",
+	"duration_sec",
+	"peak_pending_txs",
+	"avg_txs_per_block",
+	"avg_gas_per_block",
+	"blocks_produced",
+	"empty_blocks",
+	"validator_failure_scenario",
+	"recovery_time_sec",
+	"max_no_block_interval_sec",
+	"notes",
+}
+
 // LoadGenConfig holds the configuration for the load generator.
 type LoadGenConfig struct {
-	RPC          string
-	Mode         string
-	Accounts     int
-	TxCount      int
-	Rate         int  // TPS target
-	Duration     int  // seconds
-	ForceFullKey bool // if true, always use PubKeyMode=Full (avoids race with chain pubkey cache)
+	RPC            string
+	Mode           string
+	Accounts       int
+	TxCount        int
+	Rate           int  // TPS target
+	Duration       int  // seconds
+	ForceFullKey   bool // if true, always use PubKeyMode=Full (avoids race with chain pubkey cache)
+	EventSize      int
+	BatchSize      int
+	EventRate      int
+	GatewayCount   int
+	ReceiptTimeout int
+	Workload       string
+	RunID          string
+	CSVOut         string
+	Notes          string
 }
 
 // Account represents a test account with its keys and nonce.
@@ -76,6 +118,8 @@ type Stats struct {
 	BlocksObserved int64
 	StartTime      time.Time
 	EndTime        time.Time
+	latencyMu      sync.Mutex
+	Latencies      []time.Duration
 }
 
 func main() {
@@ -89,7 +133,36 @@ func main() {
 	flag.IntVar(&cfg.Duration, "duration", defaultDuration, "Duration in seconds")
 	flag.BoolVar(&printAddrs, "print-addresses", false, "Print PQC pubkey-derived addresses (for genesis.alloc) and exit")
 	flag.BoolVar(&cfg.ForceFullKey, "full-pubkey", true, "Always use PubKeyMode=Full (avoids race with chain pubkey cache; default true for PQC-only mode)")
+	flag.IntVar(&cfg.EventSize, "event-size", 0, "IoT event payload size in bytes; 0 keeps empty transfer payloads")
+	flag.IntVar(&cfg.BatchSize, "batch-size", 1, "IoT events encoded per transaction")
+	flag.IntVar(&cfg.EventRate, "event-rate", 0, "Target IoT events per second; when set, derives tx rate from event-rate / batch-size")
+	flag.IntVar(&cfg.GatewayCount, "gateway-count", 1, "Logical gateway count for CSV reporting and payload variation")
+	flag.IntVar(&cfg.ReceiptTimeout, "receipt-timeout", 120, "Seconds to keep waiting for confirmations after sending completes")
+	flag.StringVar(&cfg.Workload, "workload", "raw", "Workload label for CSV output")
+	flag.StringVar(&cfg.RunID, "run-id", "", "Run identifier for CSV output")
+	flag.StringVar(&cfg.CSVOut, "csv-out", "", "Append IoT-J-compatible CSV summary to this path")
+	flag.StringVar(&cfg.Notes, "notes", "", "Free-form notes for CSV output")
 	flag.Parse()
+
+	txCountSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "txcount" {
+			txCountSet = true
+		}
+	})
+
+	if cfg.BatchSize <= 0 {
+		log.Fatalf("Invalid config: batch-size must be > 0")
+	}
+	if cfg.EventRate > 0 {
+		cfg.Rate = int(math.Ceil(float64(cfg.EventRate) / float64(cfg.BatchSize)))
+		if !txCountSet {
+			cfg.TxCount = int(math.Ceil(float64(cfg.EventRate*cfg.Duration) / float64(cfg.BatchSize)))
+		}
+	}
+	if cfg.RunID == "" {
+		cfg.RunID = fmt.Sprintf("%s-%s-b%d-%s", cfg.Workload, cfg.Mode, cfg.BatchSize, time.Now().UTC().Format("20060102T150405Z"))
+	}
 
 	if printAddrs {
 		if err := printPQCAddresses(); err != nil {
@@ -157,7 +230,7 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		trackConfirmations(ctx, client, txChan, stats)
+		trackConfirmations(ctx, client, txChan, stats, time.Duration(cfg.ReceiptTimeout)*time.Second)
 	}()
 
 	wg.Wait()
@@ -165,6 +238,11 @@ func main() {
 
 	// Print results
 	printResults(&cfg, stats)
+	if cfg.CSVOut != "" {
+		if err := writeIoTJCSV(&cfg, stats); err != nil {
+			log.Fatalf("Failed to write CSV: %v", err)
+		}
+	}
 }
 
 // loadPrefundedAccounts loads pre-funded accounts from hardcoded private keys.
@@ -255,12 +333,26 @@ func validateConfig(cfg *LoadGenConfig) error {
 	if cfg.Duration <= 0 {
 		return fmt.Errorf("duration must be > 0")
 	}
+	if cfg.BatchSize <= 0 {
+		return fmt.Errorf("batch-size must be > 0")
+	}
+	if cfg.EventSize < 0 {
+		return fmt.Errorf("event-size must be >= 0")
+	}
+	if cfg.EventRate < 0 {
+		return fmt.Errorf("event-rate must be >= 0")
+	}
+	if cfg.GatewayCount <= 0 {
+		return fmt.Errorf("gateway-count must be > 0")
+	}
+	if cfg.ReceiptTimeout <= 0 {
+		return fmt.Errorf("receipt-timeout must be > 0")
+	}
 	if cfg.Mode != "pqc" && cfg.Mode != "hybrid" && cfg.Mode != "ecdsa" {
 		return fmt.Errorf("mode must be pqc, hybrid, or ecdsa")
 	}
 	return nil
 }
-
 
 func getAccountNonce(client *rpc.Client, addr common.Address) (uint64, error) {
 	var nonceHex string
@@ -302,11 +394,11 @@ func sendTransactions(ctx context.Context, client *rpc.Client, accounts []*Accou
 
 		switch cfg.Mode {
 		case "pqc":
-			tx, err = buildPQCTx(acc, cfg, chainID)
+			tx, err = buildPQCTx(acc, cfg, chainID, sentCount)
 		case "hybrid":
-			tx, err = buildHybridTx(acc, cfg, chainID)
+			tx, err = buildHybridTx(acc, cfg, chainID, sentCount)
 		case "ecdsa":
-			tx, err = buildECDSATx(acc, cfg, chainID)
+			tx, err = buildECDSATx(acc, cfg, chainID, sentCount)
 		}
 
 		if err != nil {
@@ -342,7 +434,44 @@ func sendTransactions(ctx context.Context, client *rpc.Client, accounts []*Accou
 	}
 }
 
-func buildPQCTx(acc *Account, cfg LoadGenConfig, chainID *big.Int) (*types.Transaction, error) {
+func makeIoTPayload(cfg LoadGenConfig, txIndex int) []byte {
+	if cfg.EventSize <= 0 {
+		return nil
+	}
+	payload := make([]byte, cfg.EventSize*cfg.BatchSize)
+	for eventIdx := 0; eventIdx < cfg.BatchSize; eventIdx++ {
+		offset := eventIdx * cfg.EventSize
+		end := offset + cfg.EventSize
+		eventNumber := txIndex*cfg.BatchSize + eventIdx
+		gatewayIndex := eventNumber % cfg.GatewayCount
+		for i := offset; i < end; i++ {
+			payload[i] = byte((eventNumber + gatewayIndex + i) & 0xff)
+		}
+		if cfg.EventSize >= 66 {
+			copy(payload[offset:offset+16], crypto.Keccak256([]byte(fmt.Sprintf("%s:%d:%d", cfg.RunID, eventNumber, gatewayIndex)))[:16])
+			big.NewInt(time.Now().Unix()).FillBytes(payload[offset+16 : offset+24])
+			payload[offset+24] = byte(eventNumber >> 8)
+			payload[offset+25] = byte(eventNumber)
+			copy(payload[offset+26:offset+58], crypto.Keccak256([]byte(fmt.Sprintf("value:%s:%d", cfg.RunID, eventNumber))))
+			big.NewInt(int64(eventNumber)).FillBytes(payload[offset+58 : offset+66])
+		}
+	}
+	return payload
+}
+
+func estimateGasLimit(data []byte) uint64 {
+	gas := uint64(21000)
+	for _, b := range data {
+		if b == 0 {
+			gas += 4
+		} else {
+			gas += 16
+		}
+	}
+	return gas + 10000
+}
+
+func buildPQCTx(acc *Account, cfg LoadGenConfig, chainID *big.Int, txIndex int) (*types.Transaction, error) {
 	if acc.PQCSecKey == nil {
 		return nil, fmt.Errorf("no PQC secret key available")
 	}
@@ -365,22 +494,24 @@ func buildPQCTx(acc *Account, cfg LoadGenConfig, chainID *big.Int) (*types.Trans
 		}
 		pubKeyField = crypto.Keccak256(pubKey)
 	}
+	data := makeIoTPayload(cfg, txIndex)
+	gasLimit := estimateGasLimit(data)
 
 	// Create a minimal PQCTx (value transfer to self)
 	pqcTx := &types.PQCTx{
 		ChainID:    new(big.Int).Set(chainID),
 		Nonce:      acc.Nonce,
-		GasTipCap:  big.NewInt(1_000_000_000),     // 1 Gwei
-		GasFeeCap:  big.NewInt(2_000_000_000),     // 2 Gwei
-		Gas:        21000,                          // standard transfer
-		To:         &acc.Address,                   // send to self
+		GasTipCap:  big.NewInt(1_000_000_000), // 1 Gwei
+		GasFeeCap:  big.NewInt(2_000_000_000), // 2 Gwei
+		Gas:        gasLimit,
+		To:         &acc.Address, // send to self
 		Value:      big.NewInt(0),
-		Data:       []byte{},
+		Data:       data,
 		AccessList: types.AccessList{},
 		DSAProfile: "PC-DSA-Standard",
 		PubKeyMode: pubKeyMode,
 		PublicKey:  pubKeyField,
-		Signature:  nil,                   // will be set by signer
+		Signature:  nil, // will be set by signer
 	}
 
 	// Sign the transaction
@@ -398,10 +529,12 @@ func buildPQCTx(acc *Account, cfg LoadGenConfig, chainID *big.Int) (*types.Trans
 	return signedTx, nil
 }
 
-func buildHybridTx(acc *Account, cfg LoadGenConfig, chainID *big.Int) (*types.Transaction, error) {
+func buildHybridTx(acc *Account, cfg LoadGenConfig, chainID *big.Int, txIndex int) (*types.Transaction, error) {
 	if acc.ECDSAKey == nil || acc.PQCSecKey == nil {
 		return nil, fmt.Errorf("missing ECDSA or PQC key for hybrid mode")
 	}
+	data := makeIoTPayload(cfg, txIndex)
+	gasLimit := estimateGasLimit(data)
 
 	// Create a minimal HybridTx
 	hybridTx := &types.HybridTx{
@@ -409,10 +542,10 @@ func buildHybridTx(acc *Account, cfg LoadGenConfig, chainID *big.Int) (*types.Tr
 		Nonce:      acc.Nonce,
 		GasTipCap:  big.NewInt(1_000_000_000),
 		GasFeeCap:  big.NewInt(2_000_000_000),
-		Gas:        21000,
+		Gas:        gasLimit,
 		To:         &acc.Address,
 		Value:      big.NewInt(0),
-		Data:       []byte{},
+		Data:       data,
 		AccessList: types.AccessList{},
 		DSAProfile: "PC-DSA-Standard",
 		V:          nil,
@@ -434,21 +567,23 @@ func buildHybridTx(acc *Account, cfg LoadGenConfig, chainID *big.Int) (*types.Tr
 	return signedTx, nil
 }
 
-func buildECDSATx(acc *Account, cfg LoadGenConfig, chainID *big.Int) (*types.Transaction, error) {
+func buildECDSATx(acc *Account, cfg LoadGenConfig, chainID *big.Int, txIndex int) (*types.Transaction, error) {
 	if acc.ECDSAKey == nil {
 		return nil, fmt.Errorf("no ECDSA key available")
 	}
+	data := makeIoTPayload(cfg, txIndex)
+	gasLimit := estimateGasLimit(data)
 
 	// Create a standard EIP-1559 DynamicFeeTx (type 0x02)
 	dynamicTx := &types.DynamicFeeTx{
 		ChainID:    new(big.Int).Set(chainID),
 		Nonce:      acc.Nonce,
-		GasTipCap:  big.NewInt(1_000_000_000),     // 1 Gwei
-		GasFeeCap:  big.NewInt(2_000_000_000),     // 2 Gwei
-		Gas:        21000,                          // standard transfer
-		To:         &acc.Address,                   // send to self
+		GasTipCap:  big.NewInt(1_000_000_000), // 1 Gwei
+		GasFeeCap:  big.NewInt(2_000_000_000), // 2 Gwei
+		Gas:        gasLimit,
+		To:         &acc.Address, // send to self
 		Value:      big.NewInt(0),
-		Data:       []byte{},
+		Data:       data,
 		AccessList: types.AccessList{},
 	}
 
@@ -464,12 +599,10 @@ func buildECDSATx(acc *Account, cfg LoadGenConfig, chainID *big.Int) (*types.Tra
 	return signedTx, nil
 }
 
-func trackConfirmations(ctx context.Context, client *rpc.Client, txChan <-chan *types.Transaction, stats *Stats) {
-	confirmationTimeout := 30 * time.Second
+func trackConfirmations(ctx context.Context, client *rpc.Client, txChan <-chan *types.Transaction, stats *Stats, confirmationTimeout time.Duration) {
 	pendingTxs := make(map[string]time.Time) // txHash -> sentTime
 	var mu sync.Mutex
 
-	// Goroutine to periodically check TX confirmations
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
@@ -493,44 +626,51 @@ func trackConfirmations(ctx context.Context, client *rpc.Client, txChan <-chan *
 				atomic.AddInt64(&stats.TxConfirmed, 1)
 				atomic.AddInt64(&stats.TotalLatency, int64(confirmLatency))
 
+				stats.latencyMu.Lock()
+				stats.Latencies = append(stats.Latencies, confirmLatency)
 				if confirmLatency < stats.MinLatency {
 					stats.MinLatency = confirmLatency
 				}
 				if confirmLatency > stats.MaxLatency {
 					stats.MaxLatency = confirmLatency
 				}
+				stats.latencyMu.Unlock()
 
 				delete(pendingTxs, txHash)
 			}
 		}
 	}
 
-	// Confirmation checking loop
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				// Final confirmation check
+	for {
+		select {
+		case tx, ok := <-txChan:
+			if !ok {
+				deadline := time.Now().Add(confirmationTimeout)
+				for time.Now().Before(deadline) {
+					checkConfirmations()
+					mu.Lock()
+					pendingCount := len(pendingTxs)
+					mu.Unlock()
+					if pendingCount == 0 {
+						return
+					}
+					time.Sleep(2 * time.Second)
+				}
 				checkConfirmations()
 				return
-			case <-ticker.C:
-				checkConfirmations()
 			}
+			txHash := tx.Hash()
+			sentTime := time.Now()
+			mu.Lock()
+			pendingTxs[txHash.Hex()] = sentTime
+			mu.Unlock()
+		case <-ticker.C:
+			checkConfirmations()
+		case <-ctx.Done():
+			checkConfirmations()
+			time.Sleep(500 * time.Millisecond)
 		}
-	}()
-
-	// Main loop to add new TXs to pending
-	for tx := range txChan {
-		txHash := tx.Hash()
-		sentTime := time.Now()
-		mu.Lock()
-		pendingTxs[txHash.Hex()] = sentTime
-		mu.Unlock()
 	}
-
-	// Wait a bit for final confirmations after sender finishes
-	time.Sleep(5 * time.Second)
-	checkConfirmations()
 }
 
 func printResults(cfg *LoadGenConfig, stats *Stats) {
@@ -555,8 +695,123 @@ func printResults(cfg *LoadGenConfig, stats *Stats) {
 	fmt.Println(strings.Repeat("=", 70))
 	fmt.Printf("Mode: %s | Accounts: %d | Duration: %.1fs\n", cfg.Mode, cfg.Accounts, duration)
 	fmt.Printf("TX Sent: %d | TX Confirmed: %d | TPS: %.1f\n", txSent, txConfirmed, actualTPS)
+	if cfg.EventSize > 0 || cfg.BatchSize > 1 || cfg.EventRate > 0 {
+		fmt.Printf("IoT Events Submitted: %d | Events Confirmed: %d | Event/s: %.1f\n",
+			txSent*int64(cfg.BatchSize), txConfirmed*int64(cfg.BatchSize), actualTPS*float64(cfg.BatchSize))
+		fmt.Printf("Event Size: %d B | Batch Size: %d | Gateways: %d\n", cfg.EventSize, cfg.BatchSize, cfg.GatewayCount)
+	}
 	if txConfirmed > 0 {
-		fmt.Printf("Avg Latency: %v | Min: %v | Max: %v\n", avgLatency, stats.MinLatency, stats.MaxLatency)
+		p50 := latencyPercentile(stats, 50)
+		p95 := latencyPercentile(stats, 95)
+		p99 := latencyPercentile(stats, 99)
+		fmt.Printf("Avg Latency: %v | Min: %v | Max: %v | p50: %v | p95: %v | p99: %v\n",
+			avgLatency, stats.MinLatency, stats.MaxLatency, p50, p95, p99)
 	}
 	fmt.Println(strings.Repeat("=", 70))
+}
+
+func latencyPercentile(stats *Stats, p float64) time.Duration {
+	stats.latencyMu.Lock()
+	values := append([]time.Duration(nil), stats.Latencies...)
+	stats.latencyMu.Unlock()
+	if len(values) == 0 {
+		return 0
+	}
+	sort.Slice(values, func(i, j int) bool {
+		return values[i] < values[j]
+	})
+	idx := int(math.Ceil((p/100.0)*float64(len(values)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(values) {
+		idx = len(values) - 1
+	}
+	return values[idx]
+}
+
+func durationMillis(d time.Duration) string {
+	return fmt.Sprintf("%.2f", float64(d)/float64(time.Millisecond))
+}
+
+func appendCSV(path string, columns []string, row map[string]string) error {
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	exists := false
+	if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+		exists = true
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	w := csv.NewWriter(f)
+	defer w.Flush()
+	if !exists {
+		if err := w.Write(columns); err != nil {
+			return err
+		}
+	}
+	values := make([]string, len(columns))
+	for i, column := range columns {
+		values[i] = row[column]
+	}
+	return w.Write(values)
+}
+
+func writeIoTJCSV(cfg *LoadGenConfig, stats *Stats) error {
+	duration := stats.EndTime.Sub(stats.StartTime).Seconds()
+	txSent := atomic.LoadInt64(&stats.TxSent)
+	txConfirmed := atomic.LoadInt64(&stats.TxConfirmed)
+	rejectedTxs := txSent - txConfirmed
+	if rejectedTxs < 0 {
+		rejectedTxs = 0
+	}
+
+	avgLatency := time.Duration(0)
+	if txConfirmed > 0 {
+		totalLat := atomic.LoadInt64(&stats.TotalLatency)
+		avgLatency = time.Duration(totalLat / txConfirmed)
+	}
+
+	targetEventsPerSec := cfg.Rate * cfg.BatchSize
+	if cfg.EventRate > 0 {
+		targetEventsPerSec = cfg.EventRate
+	}
+
+	row := map[string]string{
+		"run_id":                     cfg.RunID,
+		"workload_id":                cfg.Workload,
+		"mode":                       strings.ToUpper(cfg.Mode),
+		"batch_size":                 fmt.Sprintf("%d", cfg.BatchSize),
+		"gateway_count":              fmt.Sprintf("%d", cfg.GatewayCount),
+		"event_size":                 fmt.Sprintf("%d", cfg.EventSize),
+		"target_events_per_sec":      fmt.Sprintf("%d", targetEventsPerSec),
+		"submitted_events":           fmt.Sprintf("%d", txSent*int64(cfg.BatchSize)),
+		"submitted_txs":              fmt.Sprintf("%d", txSent),
+		"committed_events":           fmt.Sprintf("%d", txConfirmed*int64(cfg.BatchSize)),
+		"committed_txs":              fmt.Sprintf("%d", txConfirmed),
+		"rejected_events":            fmt.Sprintf("%d", rejectedTxs*int64(cfg.BatchSize)),
+		"avg_latency_ms":             durationMillis(avgLatency),
+		"p50_latency_ms":             durationMillis(latencyPercentile(stats, 50)),
+		"p95_latency_ms":             durationMillis(latencyPercentile(stats, 95)),
+		"p99_latency_ms":             durationMillis(latencyPercentile(stats, 99)),
+		"duration_sec":               fmt.Sprintf("%.2f", duration),
+		"peak_pending_txs":           "",
+		"avg_txs_per_block":          "",
+		"avg_gas_per_block":          "",
+		"blocks_produced":            "",
+		"empty_blocks":               "",
+		"validator_failure_scenario": "",
+		"recovery_time_sec":          "",
+		"max_no_block_interval_sec":  "",
+		"notes":                      cfg.Notes,
+	}
+
+	return appendCSV(cfg.CSVOut, iotjCSVColumns, row)
 }

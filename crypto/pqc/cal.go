@@ -2,14 +2,13 @@
 //
 // Architecture:
 //
-//	Upper layers (TX, consensus, P2P) reference only SecurityTier values —
+//	Upper layers (TX, consensus, P2P) reference only SecurityTier values,
 //	never raw algorithm parameters or NIST level numbers. The TieredCAL
-//	interface maps each tier to a DSA profile, enabling a surgical swap
-//	when Phase 1-B (circl fork with custom parameters) lands.
+//	interface maps each tier to a FIPS 204 ML-DSA profile.
 //
-//	TierConsensus → ProfileConsensus (PC-DSA-Consensus, proxy: mldsa44)
-//	TierStandard  → ProfileStandard  (PC-DSA-Standard,  proxy: mldsa65)
-//	KEM session   → ProfileKEMSession (PC-KEM-Session,  proxy: mlkem512)
+//	TierConsensus -> ProfileConsensus (PC-DSA-Consensus, proxy: mldsa44)
+//	TierStandard  -> ProfileStandard  (PC-DSA-Standard,  proxy: mldsa65)
+//	KEM session   -> ProfileKEMSession (PC-KEM-Session,  proxy: mlkem512)
 package pqc
 
 import (
@@ -81,8 +80,6 @@ func NewTieredCAL(cfg *Config) TieredCAL {
 // Replace it via Default = NewTieredCAL(chainConfig.PQCConfig) at node startup.
 var Default TieredCAL = NewTieredCAL(nil)
 
-// ── DSA ──────────────────────────────────────────────────────────────────────
-
 func (c *defaultTieredCAL) DSAKeyGen(tier SecurityTier) ([]byte, []byte, error) {
 	return DSAKeyGen(c.cfg.profileFor(tier))
 }
@@ -103,8 +100,6 @@ func (c *defaultTieredCAL) ValidateFields(tier SecurityTier, pubKey, sig []byte)
 	return ValidateDSAFields(c.cfg.profileFor(tier), pubKey, sig)
 }
 
-// ── KEM ──────────────────────────────────────────────────────────────────────
-
 func (c *defaultTieredCAL) KEMKeyGen() ([]byte, []byte, error) {
 	return KEMKeyGen(c.cfg.kemProfile())
 }
@@ -117,8 +112,6 @@ func (c *defaultTieredCAL) KEMDecapsulate(dk, ct []byte) ([]byte, error) {
 	return KEMDecapsulate(c.cfg.kemProfile(), dk, ct)
 }
 
-// ── Hybrid ───────────────────────────────────────────────────────────────────
-
 func (c *defaultTieredCAL) HybridSign(ecdsaKey []byte, tier SecurityTier, mldsaKey, msg []byte) ([]byte, error) {
 	return HybridSign(ecdsaKey, tier, mldsaKey, msg)
 }
@@ -126,8 +119,6 @@ func (c *defaultTieredCAL) HybridSign(ecdsaKey []byte, tier SecurityTier, mldsaK
 func (c *defaultTieredCAL) HybridVerify(ecdsaPub []byte, tier SecurityTier, mldsaPub, msg, sig []byte) bool {
 	return HybridVerify(ecdsaPub, tier, mldsaPub, msg, sig)
 }
-
-// ── Utilities ─────────────────────────────────────────────────────────────────
 
 func (c *defaultTieredCAL) PubkeyToAddress(pubKey []byte) common.Address {
 	return PubkeyToAddress(pubKey)

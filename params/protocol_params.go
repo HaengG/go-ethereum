@@ -191,10 +191,10 @@ const (
 	// Base costs are added on top of the standard 21,000 intrinsic gas.
 	PQCTxBaseGas    uint64 = 50_000  // ML-DSA verify overhead (benchmark-derived)
 	HybridTxBaseGas uint64 = 53_000  // ECDSA ecrecover(3000) + ML-DSA verify
-	// Calldata costs (EIP-2028 non-zero byte rate × field sizes; proxy sizes).
-	// Updated to actual custom parameter sizes in Phase 1-B.
-	PQCPubKeyCalldataGas uint64 = 1952 * 16 // PC-DSA-Standard pubkey (proxy: mldsa65)
-	PQCSigCalldataGas    uint64 = 3309 * 16 // PC-DSA-Standard signature (proxy: mldsa65)
+	// Calldata costs (EIP-2028 non-zero byte rate × field sizes).
+	// Sized for ML-DSA-65 (PC-DSA-Standard): 1952 B pubkey, 3309 B signature.
+	PQCPubKeyCalldataGas uint64 = 1952 * 16 // PC-DSA-Standard pubkey (ML-DSA-65)
+	PQCSigCalldataGas    uint64 = 3309 * 16 // PC-DSA-Standard signature (ML-DSA-65)
 )
 
 // Bls12381G1MultiExpDiscountTable is the gas discount table for BLS12-381 G1 multi exponentiation operation

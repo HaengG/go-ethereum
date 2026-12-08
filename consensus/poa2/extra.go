@@ -27,11 +27,11 @@ const (
 	validatorEntrySize = common.AddressLength + 1 + 32
 )
 
-// PQC consensus seal sizes (TierConsensus = mldsa44 proxy until Phase 1-B).
+// PQC consensus seal sizes (TierConsensus = ML-DSA-44 proxy).
 var (
 	pqcConsensusPubKeySize = pqc.DSAProfiles[pqc.ProfileConsensus].PublicKeySize // 1312
-	pqcConsensusSigSize    = pqc.DSAProfiles[pqc.ProfileConsensus].SignatureSize  // 2420
-	pqcConsensusSealSize   = pqcConsensusPubKeySize + pqcConsensusSigSize         // 3732
+	pqcConsensusSigSize    = pqc.DSAProfiles[pqc.ProfileConsensus].SignatureSize // 2420
+	pqcConsensusSealSize   = pqcConsensusPubKeySize + pqcConsensusSigSize        // 3732
 )
 
 // isPQCSeal returns true if extra-data carries a PQC seal (pubkey+sig) at the tail.

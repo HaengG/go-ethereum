@@ -4,50 +4,50 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/crypto/pqc/mldsa/mldsa33"
-	"github.com/ethereum/go-ethereum/crypto/pqc/mldsa/mldsa54"
+	"github.com/ethereum/go-ethereum/crypto/pqc/mldsa/mldsa44"
+	"github.com/ethereum/go-ethereum/crypto/pqc/mldsa/mldsa65"
 )
 
-// TestMldsa33Sizes verifies the concrete key and signature sizes for mldsa33.
-func TestMldsa33Sizes(t *testing.T) {
-	t.Logf("mldsa33: pk=%d sk=%d sig=%d",
-		mldsa33.PublicKeySize, mldsa33.PrivateKeySize, mldsa33.SignatureSize)
+// TestMldsa44Sizes verifies the concrete key and signature sizes for mldsa44.
+func TestMldsa44Sizes(t *testing.T) {
+	t.Logf("mldsa44: pk=%d sk=%d sig=%d",
+		mldsa44.PublicKeySize, mldsa44.PrivateKeySize, mldsa44.SignatureSize)
 
-	if mldsa33.PublicKeySize != 992 {
-		t.Errorf("PublicKeySize: got %d want 992", mldsa33.PublicKeySize)
+	if mldsa44.PublicKeySize != 1312 {
+		t.Errorf("PublicKeySize: got %d want 1312", mldsa44.PublicKeySize)
 	}
-	if mldsa33.SignatureSize != 1823 {
-		t.Errorf("SignatureSize: got %d want 1823", mldsa33.SignatureSize)
-	}
-}
-
-// TestMldsa54Sizes verifies the concrete key and signature sizes for mldsa54.
-func TestMldsa54Sizes(t *testing.T) {
-	t.Logf("mldsa54: pk=%d sk=%d sig=%d",
-		mldsa54.PublicKeySize, mldsa54.PrivateKeySize, mldsa54.SignatureSize)
-
-	if mldsa54.PublicKeySize != 1632 {
-		t.Errorf("PublicKeySize: got %d want 1632", mldsa54.PublicKeySize)
-	}
-	if mldsa54.SignatureSize != 2673 {
-		t.Errorf("SignatureSize: got %d want 2673", mldsa54.SignatureSize)
+	if mldsa44.SignatureSize != 2420 {
+		t.Errorf("SignatureSize: got %d want 2420", mldsa44.SignatureSize)
 	}
 }
 
-// TestMldsa33SignVerify exercises key generation, signing, and verification.
-func TestMldsa33SignVerify(t *testing.T) {
-	pk, sk, err := mldsa33.GenerateKey(nil)
+// TestMldsa65Sizes verifies the concrete key and signature sizes for mldsa65.
+func TestMldsa65Sizes(t *testing.T) {
+	t.Logf("mldsa65: pk=%d sk=%d sig=%d",
+		mldsa65.PublicKeySize, mldsa65.PrivateKeySize, mldsa65.SignatureSize)
+
+	if mldsa65.PublicKeySize != 1952 {
+		t.Errorf("PublicKeySize: got %d want 1952", mldsa65.PublicKeySize)
+	}
+	if mldsa65.SignatureSize != 3309 {
+		t.Errorf("SignatureSize: got %d want 3309", mldsa65.SignatureSize)
+	}
+}
+
+// TestMldsa44SignVerify exercises key generation, signing, and verification.
+func TestMldsa44SignVerify(t *testing.T) {
+	pk, sk, err := mldsa44.GenerateKey(nil)
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
 
-	msg := []byte("purechain-mldsa33-test")
-	sig := make([]byte, mldsa33.SignatureSize)
-	if err := mldsa33.SignTo(sk, msg, nil, false, sig); err != nil {
+	msg := []byte("purechain-mldsa44-test")
+	sig := make([]byte, mldsa44.SignatureSize)
+	if err := mldsa44.SignTo(sk, msg, nil, false, sig); err != nil {
 		t.Fatalf("SignTo: %v", err)
 	}
 
-	if !mldsa33.Verify(pk, msg, nil, sig) {
+	if !mldsa44.Verify(pk, msg, nil, sig) {
 		t.Fatal("Verify failed")
 	}
 
@@ -55,80 +55,80 @@ func TestMldsa33SignVerify(t *testing.T) {
 	tampered := make([]byte, len(sig))
 	copy(tampered, sig)
 	tampered[10] ^= 0xFF
-	if mldsa33.Verify(pk, msg, nil, tampered) {
+	if mldsa44.Verify(pk, msg, nil, tampered) {
 		t.Fatal("Verify should fail on tampered sig")
 	}
 }
 
-// TestMldsa54SignVerify exercises key generation, signing, and verification.
-func TestMldsa54SignVerify(t *testing.T) {
-	pk, sk, err := mldsa54.GenerateKey(nil)
+// TestMldsa65SignVerify exercises key generation, signing, and verification.
+func TestMldsa65SignVerify(t *testing.T) {
+	pk, sk, err := mldsa65.GenerateKey(nil)
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
 
-	msg := []byte("purechain-mldsa54-test")
-	sig := make([]byte, mldsa54.SignatureSize)
-	if err := mldsa54.SignTo(sk, msg, nil, false, sig); err != nil {
+	msg := []byte("purechain-mldsa65-test")
+	sig := make([]byte, mldsa65.SignatureSize)
+	if err := mldsa65.SignTo(sk, msg, nil, false, sig); err != nil {
 		t.Fatalf("SignTo: %v", err)
 	}
 
-	if !mldsa54.Verify(pk, msg, nil, sig) {
+	if !mldsa65.Verify(pk, msg, nil, sig) {
 		t.Fatal("Verify failed")
 	}
 }
 
-// TestMldsa33Determinism checks that two identical seeds yield equal keys and equal sigs.
-func TestMldsa33Determinism(t *testing.T) {
-	var seed [mldsa33.SeedSize]byte
+// TestMldsa44Determinism checks that two identical seeds yield equal keys and equal sigs.
+func TestMldsa44Determinism(t *testing.T) {
+	var seed [mldsa44.SeedSize]byte
 	for i := range seed {
 		seed[i] = byte(i)
 	}
 
-	pk1, sk1 := mldsa33.NewKeyFromSeed(&seed)
-	pk2, sk2 := mldsa33.NewKeyFromSeed(&seed)
+	pk1, sk1 := mldsa44.NewKeyFromSeed(&seed)
+	pk2, sk2 := mldsa44.NewKeyFromSeed(&seed)
 
 	if !bytes.Equal(pk1.Bytes(), pk2.Bytes()) {
 		t.Fatal("public keys from same seed differ")
 	}
 
 	msg := []byte("determinism-test")
-	sig1 := make([]byte, mldsa33.SignatureSize)
-	sig2 := make([]byte, mldsa33.SignatureSize)
-	_ = mldsa33.SignTo(sk1, msg, nil, false, sig1)
-	_ = mldsa33.SignTo(sk2, msg, nil, false, sig2)
+	sig1 := make([]byte, mldsa44.SignatureSize)
+	sig2 := make([]byte, mldsa44.SignatureSize)
+	_ = mldsa44.SignTo(sk1, msg, nil, false, sig1)
+	_ = mldsa44.SignTo(sk2, msg, nil, false, sig2)
 
 	if !bytes.Equal(sig1, sig2) {
 		t.Fatal("deterministic sigs from same key differ")
 	}
 }
 
-// TestMldsa33CrossKeyReject verifies that a sig by key A does not verify under key B.
-func TestMldsa33CrossKeyReject(t *testing.T) {
-	pk1, sk1, _ := mldsa33.GenerateKey(nil)
-	pk2, _, _ := mldsa33.GenerateKey(nil)
+// TestMldsa44CrossKeyReject verifies that a sig by key A does not verify under key B.
+func TestMldsa44CrossKeyReject(t *testing.T) {
+	pk1, sk1, _ := mldsa44.GenerateKey(nil)
+	pk2, _, _ := mldsa44.GenerateKey(nil)
 
 	msg := []byte("cross-key-test")
-	sig := make([]byte, mldsa33.SignatureSize)
-	_ = mldsa33.SignTo(sk1, msg, nil, false, sig)
+	sig := make([]byte, mldsa44.SignatureSize)
+	_ = mldsa44.SignTo(sk1, msg, nil, false, sig)
 
-	if mldsa33.Verify(pk2, msg, nil, sig) {
+	if mldsa44.Verify(pk2, msg, nil, sig) {
 		t.Fatal("sig by key1 must not verify under key2")
 	}
 	_ = pk1
 }
 
-// TestMldsa33SeedRoundTrip checks Seed() and NewKeyFromSeed round-trip.
-func TestMldsa33SeedRoundTrip(t *testing.T) {
-	pk, sk, _ := mldsa33.GenerateKey(nil)
+// TestMldsa44SeedRoundTrip checks Seed() and NewKeyFromSeed round-trip.
+func TestMldsa44SeedRoundTrip(t *testing.T) {
+	pk, sk, _ := mldsa44.GenerateKey(nil)
 	seed := sk.Seed()
-	if len(seed) != mldsa33.SeedSize {
-		t.Fatalf("Seed length: got %d want %d", len(seed), mldsa33.SeedSize)
+	if len(seed) != mldsa44.SeedSize {
+		t.Fatalf("Seed length: got %d want %d", len(seed), mldsa44.SeedSize)
 	}
 
-	var s [mldsa33.SeedSize]byte
+	var s [mldsa44.SeedSize]byte
 	copy(s[:], seed)
-	pk2, _ := mldsa33.NewKeyFromSeed(&s)
+	pk2, _ := mldsa44.NewKeyFromSeed(&s)
 
 	if !bytes.Equal(pk.Bytes(), pk2.Bytes()) {
 		t.Fatal("round-trip public key mismatch")

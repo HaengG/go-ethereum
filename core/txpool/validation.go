@@ -86,30 +86,16 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	if !rules.IsPrague && tx.Type() == types.SetCodeTxType {
 		return fmt.Errorf("%w: type %d rejected, pool not yet in Prague", core.ErrTxTypeNotSupported, tx.Type())
 	}
-	// Validate PQC transaction phases based on fork blocks
-	// Phase 0: only legacy TXs allowed
-	// Phase 1: legacy + HybridTx allowed (after HybridForkBlock)
-	// Phase 2: legacy + HybridTx + PQCTx allowed (after MandatoryHybridBlock)
-	// Phase 3: PQCTx only (after PQCOnlyForkBlock)
+	// The pool admits transactions for the next block, using consensus phase rules.
 	if opts.Config.PQC != nil {
-		blockNum := head.Number
-		if opts.Config.PQC.PQCOnlyForkBlock != nil && blockNum.Cmp(opts.Config.PQC.PQCOnlyForkBlock) >= 0 {
-			// Phase 3: only PQCTx allowed
-			if tx.Type() != types.PQCTxType {
-				return fmt.Errorf("%w: type %d rejected, pool in PQC-only phase", core.ErrTxTypeNotSupported, tx.Type())
-			}
-		} else if opts.Config.PQC.MandatoryHybridBlock != nil && blockNum.Cmp(opts.Config.PQC.MandatoryHybridBlock) >= 0 {
-			// Phase 2: reject legacy TXs, allow HybridTx and PQCTx
-			if tx.Type() == types.LegacyTxType {
-				return fmt.Errorf("%w: type %d rejected, legacy TX not allowed after mandatory hybrid block", core.ErrTxTypeNotSupported, tx.Type())
-			}
-			if tx.Type() != types.HybridTxType && tx.Type() != types.PQCTxType {
-				return fmt.Errorf("%w: type %d rejected, only Hybrid/PQC TXs allowed in phase 2", core.ErrTxTypeNotSupported, tx.Type())
-			}
-		} else if opts.Config.PQC.HybridForkBlock != nil && blockNum.Cmp(opts.Config.PQC.HybridForkBlock) >= 0 {
-			// Phase 1: allow legacy and HybridTx only, reject PQCTx
-			if tx.Type() == types.PQCTxType {
-				return fmt.Errorf("%w: type %d rejected, PQCTx not allowed before mandatory hybrid block", core.ErrTxTypeNotSupported, tx.Type())
+		phase := params.PQCPhase(opts.Config.PQC, new(big.Int).Add(head.Number, common.Big1))
+		if !params.IsTxTypeAllowed(phase, tx.Type()) {
+			return core.ErrTxTypeNotSupported
+		}
+		if tx.Type() == types.PQCTxType || tx.Type() == types.HybridTxType {
+			profile := opts.Config.PQC.TxDSAProfile
+			if profile != "" && tx.PQCDSAProfile() != profile {
+				return types.ErrInvalidPQCPublicKey
 			}
 		}
 	}
@@ -143,7 +129,13 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 		return core.ErrTipAboveFeeCap
 	}
 	// Make sure the transaction is signed properly
-	if _, err := types.Sender(signer, tx); err != nil {
+	if mode, ok := tx.PQCPubKeyMode(); ok && mode == types.PubKeyModeHash {
+		// Hash mode needs consensus state. Verify its signature under the pool
+		// lock in ValidateTransactionWithState, never in this stateless check.
+		if len(tx.PQCPublicKey()) != common.HashLength || tx.ChainId().Cmp(signer.ChainID()) != 0 {
+			return ErrInvalidSender
+		}
+	} else if _, err := types.Sender(signer, tx); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidSender, err)
 	}
 	// Limit nonce to 2^64-1 per EIP-2681
@@ -251,6 +243,9 @@ func validateBlobSidecarOsaka(sidecar *types.BlobTxSidecar, hashes []common.Hash
 // ValidationOptionsWithState define certain differences between stateful transaction
 // validation across the different pools without having to duplicate those checks.
 type ValidationOptionsWithState struct {
+	Config *params.ChainConfig // Optional PQC fork configuration
+	Head   *types.Header       // Current head; admission targets Head.Number + 1
+
 	State *state.StateDB // State database to check nonces and balances against
 
 	// FirstNonceGap is an optional callback to retrieve the first nonce gap in
@@ -280,7 +275,10 @@ type ValidationOptionsWithState struct {
 // rules without duplicating code and running the risk of missed updates.
 func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, opts *ValidationOptionsWithState) error {
 	// Ensure the transaction adheres to nonce ordering
-	from, err := types.Sender(signer, tx) // already validated (and cached), but cleaner to check
+	if opts.Config != nil && opts.Config.PQC != nil {
+		signer = core.NewPQCRegistrySigner(signer, func() vm.StateDB { return opts.State })
+	}
+	from, err := types.Sender(signer, tx) // hash-mode signatures require state
 	if err != nil {
 		log.Error("Transaction sender recovery failed", "err", err)
 		return err
@@ -289,10 +287,10 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 	if next > tx.Nonce() {
 		return fmt.Errorf("%w: next nonce %v, tx nonce %v", core.ErrNonceTooLow, next, tx.Nonce())
 	}
-	// PQC phase 2+: first TX from an account must use full public key mode
-	if tx.Type() == types.PQCTxType && next == tx.Nonce() {
-		if mode, ok := tx.PQCPubKeyMode(); ok && mode != types.PubKeyModeFull {
-			return fmt.Errorf("first PQC transaction from account must use full public key mode, got mode %d", mode)
+	if opts.Config != nil && opts.Config.PQC != nil {
+		phase := params.PQCPhase(opts.Config.PQC, new(big.Int).Add(opts.Head.Number, common.Big1))
+		if err := core.ValidatePQCBinding(opts.State, phase, tx, from); err != nil {
+			return err
 		}
 	}
 	// Ensure the transaction doesn't produce a nonce gap in pools that do not

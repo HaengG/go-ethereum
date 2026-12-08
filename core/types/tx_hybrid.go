@@ -111,15 +111,15 @@ func (tx *HybridTx) effectiveGasPrice(dst *big.Int, baseFee *big.Int) *big.Int {
 }
 
 // sigHash returns the hash for both ECDSA and ML-DSA signing.
-// V, R, S, PublicKey, PQCSig are excluded from the signed content.
+// V, R, S, PQCSig are excluded from the signed content.
 func (tx *HybridTx) sigHash(chainID *big.Int) common.Hash {
 	return prefixedRlpHash(HybridTxType, []interface{}{
 		chainID,
 		tx.Nonce, tx.GasTipCap, tx.GasFeeCap,
 		tx.Gas, tx.To, tx.Value, tx.Data,
 		tx.AccessList,
-		tx.DSAProfile,
-		// V, R, S, PublicKey, PQCSig excluded
+		tx.DSAProfile, tx.PublicKey,
+		// V, R, S, PQCSig excluded
 	})
 }
 

@@ -10,8 +10,8 @@ import (
 
 // PubKeyMode controls how the public key is embedded in a PQCTx.
 const (
-	PubKeyModeFull  uint8 = 0 // full ML-DSA public key — used on first TX from account
-	PubKeyModeHash  uint8 = 1 // Keccak-256(pubKey) — subsequent TXs (~98% savings)
+	PubKeyModeFull uint8 = 0 // full ML-DSA public key — used on first TX from account
+	PubKeyModeHash uint8 = 1 // Keccak-256(pubKey) — subsequent TXs (~98% savings)
 )
 
 // PQCTx is a PureChain post-quantum transaction (type 0x05).
@@ -29,7 +29,7 @@ type PQCTx struct {
 	Data       []byte
 	AccessList AccessList
 
-	// PQC signature fields (excluded from sign hash).
+	// PQC identity and signature fields (only Signature is excluded from sign hash).
 	DSAProfile string // e.g. "PC-DSA-Standard"
 	PubKeyMode uint8  // 0=full, 1=hash reference
 	PublicKey  []byte // full ML-DSA pubkey or 32-byte hash
@@ -101,16 +101,14 @@ func (tx *PQCTx) effectiveGasPrice(dst *big.Int, baseFee *big.Int) *big.Int {
 	return tip.Add(tip, baseFee)
 }
 
-// sigHash returns the hash signed by ML-DSA. PublicKey and Signature are
-// excluded so that the signed content does not depend on the signature itself.
+// sigHash binds the full public key or hash reference; only Signature is excluded.
 func (tx *PQCTx) sigHash(chainID *big.Int) common.Hash {
 	return prefixedRlpHash(PQCTxType, []interface{}{
 		chainID,
 		tx.Nonce, tx.GasTipCap, tx.GasFeeCap,
 		tx.Gas, tx.To, tx.Value, tx.Data,
 		tx.AccessList,
-		tx.DSAProfile, tx.PubKeyMode,
-		// PublicKey and Signature intentionally excluded
+		tx.DSAProfile, tx.PubKeyMode, tx.PublicKey,
 	})
 }
 

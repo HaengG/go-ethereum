@@ -1,10 +1,10 @@
 // Package params — PQC integration tests.
 //
 // These tests exercise the full PQC stack end-to-end from a single package:
-//   1. Fork phase determination (params.PQCPhase / IsTxTypeAllowed)
-//   2. TX signing: PQCTx (0x05) and HybridTx (0x06)
-//   3. PoA² PQC consensus sealing (ML-DSA Seal / verifySeal)
-//   4. P2P PQC session (ML-KEM handshake + ML-DSA node auth)
+//  1. Fork phase determination (params.PQCPhase / IsTxTypeAllowed)
+//  2. TX signing: PQCTx (0x05) and HybridTx (0x06)
+//  3. PoA² PQC consensus sealing (ML-DSA Seal / verifySeal)
+//  4. P2P PQC session (ML-KEM handshake + ML-DSA node auth)
 //
 // No Docker or live nodes are required; all tests run in-process.
 package params_test
@@ -62,8 +62,13 @@ func TestPQCPhaseForkSchedule(t *testing.T) {
 // ── TX type gating ─────────────────────────────────────────────────────────
 
 func TestIsTxTypeAllowed(t *testing.T) {
+	for typ := 0; typ <= 255; typ++ {
+		if got := params.IsTxTypeAllowed(params.PQCPhase1, byte(typ)); got != (typ <= types.HybridTxType) {
+			t.Fatalf("phase 1 txType 0x%02x: got %t", typ, got)
+		}
+	}
 	const (
-		legacy = byte(0x00)
+		legacy  = byte(0x00)
 		eip2930 = byte(0x01)
 		eip1559 = byte(0x02)
 		pqcTx   = byte(0x05)
@@ -280,11 +285,11 @@ func TestIntegrationP2PPQCSession(t *testing.T) {
 	respCh := make(chan result, 1)
 
 	go func() {
-		res, err := p2p.RunPQCHandshake(initConn, initKey, true, nil)
+		res, err := p2p.RunPQCHandshakeBound(initConn, initKey, true, nil, hashPtr(respKey.DSAPubKeyHash()), []byte("integration pair"))
 		initCh <- result{res, err}
 	}()
 	go func() {
-		res, err := p2p.RunPQCHandshake(respConn, respKey, false, nil)
+		res, err := p2p.RunPQCHandshakeBound(respConn, respKey, false, nil, nil, []byte("integration pair"))
 		respCh <- result{res, err}
 	}()
 
@@ -426,11 +431,11 @@ func TestIntegrationFullPQCPipeline(t *testing.T) {
 	ch1 := make(chan sess, 1)
 	ch2 := make(chan sess, 1)
 	go func() {
-		r, e := p2p.RunPQCHandshake(localConn, nodeKey, true, nil)
+		r, e := p2p.RunPQCHandshakeBound(localConn, nodeKey, true, nil, hashPtr(peerKey.DSAPubKeyHash()), []byte("integration pair"))
 		ch1 <- sess{r, e}
 	}()
 	go func() {
-		r, e := p2p.RunPQCHandshake(remoteConn, peerKey, false, nil)
+		r, e := p2p.RunPQCHandshakeBound(remoteConn, peerKey, false, nil, nil, []byte("integration pair"))
 		ch2 <- sess{r, e}
 	}()
 	s1 := <-ch1
@@ -448,3 +453,5 @@ func TestIntegrationFullPQCPipeline(t *testing.T) {
 	t.Logf("Full PQC pipeline OK: txAddr=%s, consensusValidator=%s, p2pSecret=%x…",
 		signedTx.Hash().Hex()[:10], validatorAddr.Hex()[:10], s1.res.SharedSecret[:4])
 }
+
+func hashPtr(hash common.Hash) *common.Hash { return &hash }

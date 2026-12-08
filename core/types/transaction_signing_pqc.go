@@ -1,6 +1,7 @@
 package types
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/big"
@@ -47,7 +48,7 @@ func (s PQCSigner) Equal(s2 Signer) bool {
 	return ok && s.chainID.Cmp(other.chainID) == 0
 }
 
-// Hash returns the sign hash for a PQCTx (PublicKey and Signature excluded).
+// Hash returns the sign hash for a PQCTx (Signature excluded).
 func (s PQCSigner) Hash(tx *Transaction) common.Hash {
 	inner, ok := tx.inner.(*PQCTx)
 	if !ok {
@@ -65,14 +66,46 @@ func (s PQCSigner) Sender(tx *Transaction) (common.Address, error) {
 	if inner.ChainID.Cmp(s.chainID) != 0 {
 		return common.Address{}, ErrPQCChainIDMismatch
 	}
-	if err := s.cal.ValidateFields(pqc.TierStandard, inner.PublicKey, inner.Signature); err != nil {
+	if inner.PubKeyMode != PubKeyModeFull {
+		return common.Address{}, ErrInvalidPQCPublicKey
+	}
+	return s.SenderWithPublicKey(tx, inner.PublicKey)
+}
+
+// SenderWithPublicKey verifies a PQCTx using a full key resolved from consensus
+// state for hash mode. It returns the native PQC address; the stateful caller
+// resolves migrated addresses through the registry.
+func (s PQCSigner) SenderWithPublicKey(tx *Transaction, pub []byte) (common.Address, error) {
+	inner, ok := tx.inner.(*PQCTx)
+	if !ok {
+		return common.Address{}, ErrNotPQCTx
+	}
+	if inner.ChainID.Cmp(s.chainID) != 0 {
+		return common.Address{}, ErrPQCChainIDMismatch
+	}
+	switch inner.PubKeyMode {
+	case PubKeyModeFull:
+		if !bytes.Equal(inner.PublicKey, pub) {
+			return common.Address{}, ErrInvalidPQCPublicKey
+		}
+	case PubKeyModeHash:
+		if len(inner.PublicKey) != common.HashLength || crypto.Keccak256Hash(pub) != common.BytesToHash(inner.PublicKey) {
+			return common.Address{}, ErrInvalidPQCPublicKey
+		}
+	default:
+		return common.Address{}, ErrInvalidPQCPublicKey
+	}
+	if inner.DSAProfile != s.cal.ProfileFor(pqc.TierStandard).Name {
+		return common.Address{}, ErrInvalidPQCPublicKey
+	}
+	if err := s.cal.ValidateFields(pqc.TierStandard, pub, inner.Signature); err != nil {
 		return common.Address{}, fmt.Errorf("%w: %v", ErrInvalidPQCPublicKey, err)
 	}
 	txHash := s.Hash(tx)
-	if !s.cal.DSAVerify(pqc.TierStandard, inner.PublicKey, txHash.Bytes(), inner.Signature) {
+	if !s.cal.DSAVerify(pqc.TierStandard, pub, txHash.Bytes(), inner.Signature) {
 		return common.Address{}, ErrInvalidPQCSignature
 	}
-	return s.cal.PubkeyToAddress(inner.PublicKey), nil
+	return s.cal.PubkeyToAddress(pub), nil
 }
 
 // SignatureValues returns zeros — PQCTx has no ECDSA v/r/s.
@@ -86,23 +119,33 @@ func SignPQCTx(tx *Transaction, s PQCSigner, secKey []byte) (*Transaction, error
 	if !ok {
 		return nil, ErrNotPQCTx
 	}
-	txHash := s.Hash(tx)
+	pub, err := s.cal.DSAPublicFromSecret(pqc.TierStandard, secKey)
+	if err != nil {
+		return nil, err
+	}
+	cpy := inner.copy().(*PQCTx)
+	switch cpy.PubKeyMode {
+	case PubKeyModeFull:
+		cpy.PublicKey = pub
+	case PubKeyModeHash:
+		pkHash := crypto.Keccak256Hash(pub)
+		if len(cpy.PublicKey) != common.HashLength || common.BytesToHash(cpy.PublicKey) != pkHash {
+			return nil, ErrInvalidPQCPublicKey
+		}
+	default:
+		return nil, ErrInvalidPQCPublicKey
+	}
+	txHash := s.Hash(NewTx(cpy))
 
 	sig, err := s.cal.DSASign(pqc.TierStandard, secKey, txHash.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("pqc: sign tx: %w", err)
-	}
-	pub, err := s.cal.DSAPublicFromSecret(pqc.TierStandard, secKey)
-	if err != nil {
-		return nil, err
 	}
 	// Self-verify before returning (fault injection defense).
 	if !s.cal.DSAVerify(pqc.TierStandard, pub, txHash.Bytes(), sig) {
 		return nil, errors.New("pqc: self-verification failed after signing")
 	}
 
-	cpy := inner.copy().(*PQCTx)
-	cpy.PublicKey = pub
 	cpy.Signature = sig
 	return NewTx(cpy), nil
 }
@@ -132,7 +175,7 @@ func (s HybridSigner) Equal(s2 Signer) bool {
 	return ok && s.chainID.Cmp(other.chainID) == 0
 }
 
-// Hash returns the sign hash for a HybridTx (V, R, S, PublicKey, PQCSig excluded).
+// Hash returns the sign hash for a HybridTx (V, R, S, PQCSig excluded).
 func (s HybridSigner) Hash(tx *Transaction) common.Hash {
 	inner, ok := tx.inner.(*HybridTx)
 	if !ok {
@@ -160,6 +203,9 @@ func (s HybridSigner) Sender(tx *Transaction) (common.Address, error) {
 	}
 
 	// 2. ML-DSA: verify
+	if inner.DSAProfile != s.cal.ProfileFor(pqc.TierStandard).Name {
+		return common.Address{}, ErrInvalidPQCPublicKey
+	}
 	if err := s.cal.ValidateFields(pqc.TierStandard, inner.PublicKey, inner.PQCSig); err != nil {
 		return common.Address{}, fmt.Errorf("%w: %v", ErrInvalidPQCPublicKey, err)
 	}
@@ -190,7 +236,13 @@ func SignHybridTx(tx *Transaction, s HybridSigner, ecdsaKey, mldsaKey []byte) (*
 	if !ok {
 		return nil, ErrNotHybridTx
 	}
-	txHash := s.Hash(tx)
+	mlPub, err := s.cal.DSAPublicFromSecret(pqc.TierStandard, mldsaKey)
+	if err != nil {
+		return nil, err
+	}
+	cpy := inner.copy().(*HybridTx)
+	cpy.PublicKey = mlPub
+	txHash := s.Hash(NewTx(cpy))
 
 	// ECDSA sign
 	ecPriv, err := crypto.ToECDSA(ecdsaKey)
@@ -207,17 +259,10 @@ func SignHybridTx(tx *Transaction, s HybridSigner, ecdsaKey, mldsaKey []byte) (*
 	if err != nil {
 		return nil, fmt.Errorf("hybrid: mldsa sign: %w", err)
 	}
-	mlPub, err := s.cal.DSAPublicFromSecret(pqc.TierStandard, mldsaKey)
-	if err != nil {
-		return nil, err
-	}
-
-	cpy := inner.copy().(*HybridTx)
 	cpy.R = new(big.Int).SetBytes(ecSig[:32])
 	cpy.S = new(big.Int).SetBytes(ecSig[32:64])
 	// recoverPlain expects v in {27, 28} (legacy format): add 27 to recovery ID.
 	cpy.V = new(big.Int).SetInt64(int64(ecSig[64]) + 27)
-	cpy.PublicKey = mlPub
 	cpy.PQCSig = mlSig
 	return NewTx(cpy), nil
 }

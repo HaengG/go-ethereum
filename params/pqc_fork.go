@@ -54,14 +54,14 @@ func PQCPhase(cfg *PQCConfig, blockNum *big.Int) int {
 //	Phase 2: HybridTx (0x06) and PQCTx (0x05) only
 //	Phase 3: PQCTx (0x05) only
 func IsTxTypeAllowed(phase int, txType byte) bool {
-	const pqcTxType    byte = 0x05
+	const pqcTxType byte = 0x05
 	const hybridTxType byte = 0x06
 
 	switch phase {
 	case PQCPhase0:
-		return txType != pqcTxType && txType != hybridTxType
+		return txType <= 0x04
 	case PQCPhase1:
-		return true
+		return txType <= hybridTxType
 	case PQCPhase2:
 		return txType == pqcTxType || txType == hybridTxType
 	case PQCPhase3:

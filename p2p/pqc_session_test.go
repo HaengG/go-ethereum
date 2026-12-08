@@ -17,6 +17,16 @@ import (
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
+// RunPQCHandshake is an unbound compatibility helper available only to tests.
+func RunPQCHandshake(rw io.ReadWriter, local *PQCNodeKey, isInitiator bool, cal pqc.TieredCAL) (*PQCSessionResult, error) {
+	return runPQCHandshake(rw, local, isInitiator, cal, nil, nil)
+}
+
+// RunPQCHandshakeWithPeer is an unbound compatibility helper available only to tests.
+func RunPQCHandshakeWithPeer(rw io.ReadWriter, local *PQCNodeKey, isInitiator bool, cal pqc.TieredCAL, expected *common.Hash) (*PQCSessionResult, error) {
+	return runPQCHandshake(rw, local, isInitiator, cal, expected, nil)
+}
+
 // runHandshakePair runs a PQC handshake over net.Pipe() and returns both results.
 func runHandshakePair(t *testing.T, initKey, respKey *PQCNodeKey) (*PQCSessionResult, *PQCSessionResult) {
 	t.Helper()
@@ -301,10 +311,84 @@ func newPQCSessionTestKey(t *testing.T) *PQCNodeKey {
 // exchange and ephemeral private keys are cleared on every return path.
 type pqcSessionTestCAL struct {
 	pqc.TieredCAL
+	verifications  int
 	privateKeys    [][]byte
 	sharedSecrets  [][]byte
 	encapsulations int
 	decapsulations int
+}
+
+func (c *pqcSessionTestCAL) DSAVerify(tier pqc.SecurityTier, pub, msg, sig []byte) bool {
+	c.verifications++
+	return c.TieredCAL.DSAVerify(tier, pub, msg, sig)
+}
+
+func TestPQCHandshakeBoundMissingBinding(t *testing.T) {
+	key := newPQCSessionTestKey(t)
+	hash := key.DSAPubKeyHash()
+	for _, tc := range []struct {
+		initiator bool
+		expected  *common.Hash
+		binding   []byte
+	}{
+		{true, &hash, nil}, {true, &hash, []byte{}},
+		{false, nil, nil}, {false, &hash, nil},
+		{true, nil, []byte("shared pair")},
+	} {
+		// nil rw proves rejection occurs before I/O or key generation.
+		res, err := RunPQCHandshakeBound(nil, key, tc.initiator, nil, tc.expected, tc.binding)
+		if res != nil || !errors.Is(err, ErrMissingBinding) {
+			t.Fatalf("initiator=%t: got %v, %v", tc.initiator, res, err)
+		}
+	}
+}
+
+func TestPQCHandshakeBoundReflectedInit(t *testing.T) {
+	key := newPQCSessionTestKey(t)
+	binding := []byte("shared symmetric RLPx node pair")
+	init := &pqcInitMsg{Version: pqcSessionVersion, KEMek: key.KEMek, DSAPub: key.DSAPubKey}
+	var err error
+	init.DSASig, err = pqc.Default.DSASign(pqc.TierConsensus, key.DSASecKey,
+		initSignInput(init.Version, init.KEMek, init.DSAPub, init.Nonce[:], binding))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rw := new(bytes.Buffer)
+	if err := sendMsg(rw, init); err != nil {
+		t.Fatal(err)
+	}
+	cal := &pqcSessionTestCAL{TieredCAL: pqc.Default}
+	res, err := RunPQCHandshakeBound(rw, key, false, cal, nil, binding)
+	if res != nil || !errors.Is(err, ErrSelfReflection) {
+		t.Fatalf("reflected init: %v, %v", res, err)
+	}
+	if cal.verifications != 0 || cal.encapsulations != 0 {
+		t.Fatal("reflection performed signature verification or KEM exchange")
+	}
+}
+
+func TestPQCHandshakeIdentityCheckBeforeVerify(t *testing.T) {
+	local, remote := newPQCSessionTestKey(t), newPQCSessionTestKey(t)
+	expected := common.Hash{1}
+	for _, initiator := range []bool{true, false} {
+		cal := &pqcSessionTestCAL{TieredCAL: pqc.Default}
+		res, err := runPQCWithTestPeer(t, local, initiator, cal, &expected, func(conn net.Conn) error {
+			if !initiator {
+				return sendMsg(conn, &pqcInitMsg{Version: pqcSessionVersion, DSAPub: remote.DSAPubKey})
+			}
+			var init pqcInitMsg
+			if err := recvMsg(conn, &init); err != nil {
+				return err
+			}
+			return sendMsg(conn, &pqcRespMsg{Version: pqcSessionVersion, DSAPub: remote.DSAPubKey, InitNonce: init.Nonce})
+		})
+		if res != nil || !errors.Is(err, ErrPeerIdentityMismatch) {
+			t.Fatalf("initiator=%t: got %v, %v", initiator, res, err)
+		}
+		if cal.verifications != 0 {
+			t.Fatal("verified a signature before rejecting the wrong peer hash")
+		}
+	}
 }
 
 func (c *pqcSessionTestCAL) KEMKeyGen() ([]byte, []byte, error) {
@@ -841,7 +925,7 @@ func TestPQCHandshakeInvalidLocalKey(t *testing.T) {
 				func() (*PQCSessionResult, error) { return RunPQCHandshake(nil, local, initiator, nil) },
 				func() (*PQCSessionResult, error) { return RunPQCHandshakeWithPeer(nil, local, initiator, nil, nil) },
 				func() (*PQCSessionResult, error) {
-					return RunPQCHandshakeBound(nil, local, initiator, nil, nil, []byte("binding"))
+					return RunPQCHandshakeBound(nil, local, initiator, nil, &common.Hash{}, []byte("binding"))
 				},
 			} {
 				res, err := run()

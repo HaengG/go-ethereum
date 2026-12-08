@@ -31,6 +31,8 @@ import (
 const pqcSessionVersion uint = 2
 
 var (
+	// ErrMissingBinding indicates a missing channel binding or initiator peer pin.
+	ErrMissingBinding = errors.New("p2p pqc: missing binding")
 	// ErrInvalidPeerSignature indicates the peer failed ML-DSA authentication.
 	ErrInvalidPeerSignature = errors.New("p2p pqc: invalid peer signature")
 	// ErrNonceMismatch indicates the response did not echo the initiator's nonce.
@@ -220,32 +222,20 @@ func finConfirmMAC(confirmKey, transcriptHash []byte) []byte {
 
 // ── handshake ─────────────────────────────────────────────────────────────────
 
-// RunPQCHandshake performs the post-RLPx PQC session establishment.
-// rw must be the established (encrypted) connection — typically the
-// io.ReadWriter provided by rlpx.Conn after Handshake() completes.
-// local is the node's PQC key material; cal defaults to pqc.Default if nil.
-// The function is goroutine-safe: it only reads/writes to rw serially.
-// This compatibility wrapper does not bind the peer identity or RLPx channel.
-// Production callers MUST use RunPQCHandshakeBound with RLPx channel binding
-// and the expected ENR peer hash.
-func RunPQCHandshake(rw io.ReadWriter, local *PQCNodeKey, isInitiator bool, cal pqc.TieredCAL) (*PQCSessionResult, error) {
-	return RunPQCHandshakeBound(rw, local, isInitiator, cal, nil, nil)
-}
-
-// RunPQCHandshakeWithPeer performs the handshake and, when provided, checks the
-// peer's DSA public key against the expected hash from its authenticated ENR.
-// This compatibility wrapper does not bind the RLPx channel. Production callers
-// MUST use RunPQCHandshakeBound with RLPx channel binding and the expected ENR peer hash.
-func RunPQCHandshakeWithPeer(rw io.ReadWriter, local *PQCNodeKey, isInitiator bool, cal pqc.TieredCAL, expectedPeerDSAPubHash *common.Hash) (*PQCSessionResult, error) {
-	return RunPQCHandshakeBound(rw, local, isInitiator, cal, expectedPeerDSAPubHash, nil)
-}
-
 // RunPQCHandshakeBound performs the authenticated, channel-bound PQC handshake.
 // rw must be an established encrypted RLPx connection. Production callers MUST
 // pass the expected DSA key hash from that peer's authenticated ENR and a channel
 // binding shared by both roles, such as an RLPx handshake hash or both RLPx node
-// public keys in initiator/responder order. cal defaults to pqc.Default.
+// public keys in canonical sorted order. Inbound responders may omit the peer
+// hash; initiators must pin it. cal defaults to pqc.Default.
 func RunPQCHandshakeBound(rw io.ReadWriter, local *PQCNodeKey, isInitiator bool, cal pqc.TieredCAL, expectedPeerDSAPubHash *common.Hash, channelBinding []byte) (*PQCSessionResult, error) {
+	if len(channelBinding) == 0 || (isInitiator && expectedPeerDSAPubHash == nil) {
+		return nil, ErrMissingBinding
+	}
+	return runPQCHandshake(rw, local, isInitiator, cal, expectedPeerDSAPubHash, channelBinding)
+}
+
+func runPQCHandshake(rw io.ReadWriter, local *PQCNodeKey, isInitiator bool, cal pqc.TieredCAL, expectedPeerDSAPubHash *common.Hash, channelBinding []byte) (*PQCSessionResult, error) {
 	if local == nil || len(local.DSASecKey) == 0 || len(local.DSAPubKey) == 0 {
 		return nil, ErrInvalidLocalKey
 	}
@@ -301,12 +291,12 @@ func runPQCInitiator(rw io.ReadWriter, local *PQCNodeKey, cal pqc.TieredCAL, exp
 	if bytes.Equal(resp.DSAPub, local.DSAPubKey) {
 		return nil, ErrSelfReflection
 	}
+	if expectedPeerDSAPubHash != nil && pqc.PubkeyHash(resp.DSAPub) != *expectedPeerDSAPubHash {
+		return nil, ErrPeerIdentityMismatch
+	}
 	respSigInput := respSignInput(resp.Version, ephEk, resp.KEMct, local.DSAPubKey, resp.DSAPub, initNonce[:], resp.RespNonce[:], channelBinding)
 	if !cal.DSAVerify(pqc.TierConsensus, resp.DSAPub, respSigInput, resp.DSASig) {
 		return nil, ErrInvalidPeerSignature
-	}
-	if expectedPeerDSAPubHash != nil && pqc.PubkeyHash(resp.DSAPub) != *expectedPeerDSAPubHash {
-		return nil, ErrPeerIdentityMismatch
 	}
 
 	// 4. Decapsulate KEM ciphertext → shared secret.
@@ -356,12 +346,12 @@ func runPQCResponder(rw io.ReadWriter, local *PQCNodeKey, cal pqc.TieredCAL, exp
 	if bytes.Equal(init.DSAPub, local.DSAPubKey) {
 		return nil, ErrSelfReflection
 	}
+	if expectedPeerDSAPubHash != nil && pqc.PubkeyHash(init.DSAPub) != *expectedPeerDSAPubHash {
+		return nil, ErrPeerIdentityMismatch
+	}
 	initSigInput := initSignInput(init.Version, init.KEMek, init.DSAPub, init.Nonce[:], channelBinding)
 	if !cal.DSAVerify(pqc.TierConsensus, init.DSAPub, initSigInput, init.DSASig) {
 		return nil, ErrInvalidPeerSignature
-	}
-	if expectedPeerDSAPubHash != nil && pqc.PubkeyHash(init.DSAPub) != *expectedPeerDSAPubHash {
-		return nil, ErrPeerIdentityMismatch
 	}
 
 	// 3. Encapsulate → (ciphertext, shared secret).

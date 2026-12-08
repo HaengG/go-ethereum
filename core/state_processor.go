@@ -98,7 +98,10 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 
 	// Iterate over and process the individual transactions
 	for i, tx := range block.Transactions() {
-		msg, err := TransactionToMessage(tx, signer, header.BaseFee)
+		if config.PQC != nil && !params.IsTxTypeAllowed(params.PQCPhase(config.PQC, blockNumber), tx.Type()) {
+			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash(), ErrTxTypeNotSupported)
+		}
+		msg, err := TransactionToMessage(tx, pqcSignerForState(signer, tracingStateDB, config), header.BaseFee)
 		if err != nil {
 			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
 		}
@@ -170,9 +173,31 @@ func ApplyTransactionWithEVM(msg *Message, gp *GasPool, statedb *state.StateDB, 
 			defer func() { hooks.OnTxEnd(receipt, err) }()
 		}
 	}
+	// Enforce migration rules on imported blocks as well as locally mined blocks.
+	bindingSnapshot := -1
+	if config := evm.ChainConfig(); config.PQC != nil {
+		phase := params.PQCPhase(config.PQC, blockNumber)
+		if !params.IsTxTypeAllowed(phase, tx.Type()) {
+			return nil, ErrTxTypeNotSupported
+		}
+		if tx.Type() == types.PQCTxType || tx.Type() == types.HybridTxType {
+			profile := config.PQC.TxDSAProfile
+			if profile != "" && tx.PQCDSAProfile() != profile {
+				return nil, types.ErrInvalidPQCPublicKey
+			}
+			bindingSnapshot = evm.StateDB.Snapshot()
+			if err := ValidateAndUpdatePQCBinding(evm.StateDB, phase, tx, msg.From); err != nil {
+				evm.StateDB.RevertToSnapshot(bindingSnapshot)
+				return nil, err
+			}
+		}
+	}
 	// Apply the transaction to the current state (included in the env).
 	result, err := ApplyMessage(evm, msg, gp)
 	if err != nil {
+		if bindingSnapshot >= 0 {
+			evm.StateDB.RevertToSnapshot(bindingSnapshot)
+		}
 		return nil, err
 	}
 	// Update the state with pending changes.
@@ -233,7 +258,10 @@ func MakeReceipt(evm *vm.EVM, result *ExecutionResult, statedb *state.StateDB, b
 // for the transaction and an error if the transaction failed,
 // indicating the block was invalid.
 func ApplyTransaction(evm *vm.EVM, gp *GasPool, statedb *state.StateDB, header *types.Header, tx *types.Transaction) (*types.Receipt, error) {
-	msg, err := TransactionToMessage(tx, types.MakeSigner(evm.ChainConfig(), header.Number, header.Time), header.BaseFee)
+	if cfg := evm.ChainConfig().PQC; cfg != nil && !params.IsTxTypeAllowed(params.PQCPhase(cfg, header.Number), tx.Type()) {
+		return nil, ErrTxTypeNotSupported
+	}
+	msg, err := TransactionToMessage(tx, pqcSignerForState(types.MakeSigner(evm.ChainConfig(), header.Number, header.Time), evm.StateDB, evm.ChainConfig()), header.BaseFee)
 	if err != nil {
 		return nil, err
 	}

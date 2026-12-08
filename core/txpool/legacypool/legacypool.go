@@ -34,6 +34,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
@@ -230,6 +231,8 @@ func (config *Config) sanitize() Config {
 // will reject new transactions with delegations from that account with standard in-flight
 // transactions.
 type LegacyPool struct {
+	registryState atomic.Pointer[state.StateDB] // isolated PQC sender-resolution snapshot
+
 	config      Config
 	chainconfig *params.ChainConfig
 	chain       BlockChain
@@ -286,6 +289,15 @@ func New(config Config, chain BlockChain) *LegacyPool {
 		reorgShutdownCh: make(chan struct{}),
 		initDoneCh:      make(chan struct{}),
 	}
+	if pool.chainconfig.PQC != nil {
+		pool.signer = core.NewPQCRegistrySigner(signer, func() vm.StateDB {
+			if db := pool.registryState.Load(); db != nil {
+				return db
+			}
+			return nil
+		})
+		pool.queue = newQueue(config, pool.signer)
+	}
 	pool.priced = newPricedList(pool.all)
 
 	return pool
@@ -330,6 +342,9 @@ func (pool *LegacyPool) Init(gasTip uint64, head *types.Header, reserver txpool.
 	}
 	pool.currentHead.Store(head)
 	pool.currentState = statedb
+	if pool.chainconfig.PQC != nil {
+		pool.registryState.Store(statedb.Copy())
+	}
 	pool.pendingNonces = newNoncer(statedb)
 
 	pool.wg.Add(1)
@@ -574,7 +589,9 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 // rules and adheres to some heuristic limits of the local node (price and size).
 func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 	opts := &txpool.ValidationOptionsWithState{
-		State: pool.currentState,
+		Config: pool.chainconfig,
+		Head:   pool.currentHead.Load(),
+		State:  pool.currentState,
 
 		FirstNonceGap:    nil, // Pool allows arbitrary arrival order, don't invalidate nonce gaps
 		UsedAndLeftSlots: nil, // Pool has own mechanism to limit the number of transactions
@@ -1392,6 +1409,9 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 	}
 	pool.currentHead.Store(newHead)
 	pool.currentState = statedb
+	if pool.chainconfig.PQC != nil {
+		pool.registryState.Store(statedb.Copy())
+	}
 	pool.pendingNonces = newNoncer(statedb)
 
 	// Inject any transactions discarded due to reorgs

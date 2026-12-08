@@ -579,6 +579,30 @@ func (tx *Transaction) PQCPubKeyMode() (uint8, bool) {
 	return pqcTx.PubKeyMode, true
 }
 
+// PQCPublicKey returns a copy of the PQC key or hash reference, if present.
+func (tx *Transaction) PQCPublicKey() []byte {
+	switch inner := tx.inner.(type) {
+	case *PQCTx:
+		return common.CopyBytes(inner.PublicKey)
+	case *HybridTx:
+		return common.CopyBytes(inner.PublicKey)
+	default:
+		return nil
+	}
+}
+
+// PQCDSAProfile returns the signed ML-DSA profile, if present.
+func (tx *Transaction) PQCDSAProfile() string {
+	switch inner := tx.inner.(type) {
+	case *PQCTx:
+		return inner.DSAProfile
+	case *HybridTx:
+		return inner.DSAProfile
+	default:
+		return ""
+	}
+}
+
 // SetTime sets the decoding time of a transaction. This is used by tests to set
 // arbitrary times and by persistent transaction pools when loading old txs from
 // disk.

@@ -2,6 +2,7 @@ package types
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -11,6 +12,89 @@ import (
 )
 
 var testChainID = big.NewInt(900520900520)
+
+func TestHybridTxPublicKeySubstitution(t *testing.T) {
+	tx, ecKey, mlKey := newTestHybridTx(t)
+	signer := MakeHybridSigner(testChainID)
+	signed, err := SignHybridTx(tx, signer, ecKey, mlKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roguePub, rogueKey, err := pqc.Default.DSAKeyGen(pqc.TierStandard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The v1 attack re-signs the authentic payload hash under a substituted key,
+	// retaining the victim's ECDSA signature. The new hash binds that key.
+	hash := signer.Hash(signed)
+	rogueSig, err := pqc.Default.DSASign(pqc.TierStandard, rogueKey, hash.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpy := signed.inner.copy().(*HybridTx)
+	cpy.PublicKey, cpy.PQCSig = roguePub, rogueSig
+	tampered := NewTx(cpy)
+	if signer.Hash(tampered) == hash {
+		t.Fatal("signing hash did not bind the public key")
+	}
+	if _, err := signer.Sender(tampered); !errors.Is(err, ErrHybridMLDSAFail) {
+		t.Fatalf("substitution: got %v, want ML-DSA verification failure", err)
+	}
+	// Re-signing the *new* hash can pass ML-DSA, but ECDSA then recovers a
+	// different address: it cannot authorize spending from the victim account.
+	newHash := signer.Hash(tampered)
+	cpy.PQCSig, err = pqc.Default.DSASign(pqc.TierStandard, rogueKey, newHash.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	victim, err := signer.Sender(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sender, err := signer.Sender(NewTx(cpy)); err == nil && sender == victim {
+		t.Fatal("substituted key still authorized the victim account")
+	}
+}
+
+func TestPQCTxPublicKeyReference(t *testing.T) {
+	tx, key := newTestPQCTx(t)
+	signer := MakePQCSigner(testChainID)
+	pub, err := pqc.Default.DSAPublicFromSecret(pqc.TierStandard, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := tx.inner.copy().(*PQCTx)
+	inner.PubKeyMode = PubKeyModeHash
+	inner.PublicKey = crypto.Keccak256(pub)
+	signed, err := SignPQCTx(NewTx(inner), signer, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(signed.PQCPublicKey(), inner.PublicKey) {
+		t.Fatal("hash reference replaced with full key")
+	}
+	if _, err := signer.SenderWithPublicKey(signed, pub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := signer.Sender(signed); err == nil {
+		t.Fatal("hash mode verified without resolving the full key")
+	}
+	cpy := signed.inner.copy().(*PQCTx)
+	cpy.PublicKey[0] ^= 1
+	if signer.Hash(NewTx(cpy)) == signer.Hash(signed) {
+		t.Fatal("signing hash did not bind pkRef")
+	}
+	if _, err := signer.SenderWithPublicKey(NewTx(cpy), pub); err == nil {
+		t.Fatal("tampered pkRef accepted")
+	}
+	if _, err := SignPQCTx(NewTx(cpy), signer, key); err == nil {
+		t.Fatal("signed a hash reference for a different key")
+	}
+	cpy.PubKeyMode = 2
+	if _, err := SignPQCTx(NewTx(cpy), signer, key); err == nil {
+		t.Fatal("signed an unknown public key mode")
+	}
+}
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 

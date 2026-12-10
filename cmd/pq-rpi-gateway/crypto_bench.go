@@ -19,20 +19,29 @@ import (
 
 type operation struct {
 	name string
-	call func() error
+	call func(iter int) error
 }
 
-func cryptoOperations() ([]operation, error) {
+func cryptoOperations(total int) ([]operation, error) {
 	cal := pqc.Default
-	digest := crypto.Keccak256([]byte("pq-rpi-gateway microbenchmark"))
+	if total < 1 {
+		total = 1
+	}
+	digests := make([][]byte, total)
+	for i := range digests {
+		digests[i] = crypto.Keccak256([]byte(fmt.Sprintf("pq-rpi-gateway microbenchmark #%d", i)))
+	}
 	ec, err := crypto.GenerateKey()
 	if err != nil {
 		return nil, err
 	}
 	ecPub := crypto.FromECDSAPub(&ec.PublicKey)
-	ecSig, err := crypto.Sign(digest, ec)
-	if err != nil {
-		return nil, err
+	ecSigs := make([][]byte, total)
+	for i := range digests {
+		ecSigs[i], err = crypto.Sign(digests[i], ec)
+		if err != nil {
+			return nil, err
+		}
 	}
 	verify := func(ok bool) error {
 		if !ok {
@@ -41,9 +50,10 @@ func cryptoOperations() ([]operation, error) {
 		return nil
 	}
 	ops := []operation{
-		{"ecdsa_sign", func() error { _, err := crypto.Sign(digest, ec); return err }},
-		{"ecdsa_verify", func() error { return verify(crypto.VerifySignature(ecPub, digest, ecSig[:64])) }},
+		{"ecdsa_sign", func(i int) error { _, err := crypto.Sign(digests[i], ec); return err }},
+		{"ecdsa_verify", func(i int) error { return verify(crypto.VerifySignature(ecPub, digests[i], ecSigs[i][:64])) }},
 	}
+	var stdPub, stdSec []byte
 	for _, entry := range []struct {
 		name string
 		tier pqc.SecurityTier
@@ -52,28 +62,34 @@ func cryptoOperations() ([]operation, error) {
 		if err != nil {
 			return nil, err
 		}
-		sig, err := cal.DSASign(entry.tier, sec, digest)
+		if entry.tier == pqc.TierStandard {
+			stdPub, stdSec = pub, sec
+		}
+		sigs := make([][]byte, total)
+		for i := range digests {
+			sigs[i], err = cal.DSASign(entry.tier, sec, digests[i])
+			if err != nil {
+				return nil, err
+			}
+		}
+		tier := entry.tier
+		ops = append(ops,
+			operation{entry.name + "_keygen", func(int) error { _, _, err := cal.DSAKeyGen(tier); return err }},
+			operation{entry.name + "_sign", func(i int) error { _, err := cal.DSASign(tier, sec, digests[i]); return err }},
+			operation{entry.name + "_verify", func(i int) error { return verify(cal.DSAVerify(tier, pub, digests[i], sigs[i])) }},
+		)
+	}
+	ecBytes := crypto.FromECDSA(ec)
+	hybridSigs := make([][]byte, total)
+	for i := range digests {
+		hybridSigs[i], err = cal.HybridSign(ecBytes, pqc.TierStandard, stdSec, digests[i])
 		if err != nil {
 			return nil, err
 		}
-		ops = append(ops,
-			operation{entry.name + "_keygen", func() error { _, _, err := cal.DSAKeyGen(entry.tier); return err }},
-			operation{entry.name + "_sign", func() error { _, err := cal.DSASign(entry.tier, sec, digest); return err }},
-			operation{entry.name + "_verify", func() error { return verify(cal.DSAVerify(entry.tier, pub, digest, sig)) }},
-		)
-	}
-	pub, sec, err := cal.DSAKeyGen(pqc.TierStandard)
-	if err != nil {
-		return nil, err
-	}
-	ecBytes := crypto.FromECDSA(ec)
-	hybridSig, err := cal.HybridSign(ecBytes, pqc.TierStandard, sec, digest)
-	if err != nil {
-		return nil, err
 	}
 	ops = append(ops,
-		operation{"hybrid_sign", func() error { _, err := cal.HybridSign(ecBytes, pqc.TierStandard, sec, digest); return err }},
-		operation{"hybrid_verify", func() error { return verify(cal.HybridVerify(ecPub, pqc.TierStandard, pub, digest, hybridSig)) }},
+		operation{"hybrid_sign", func(i int) error { _, err := cal.HybridSign(ecBytes, pqc.TierStandard, stdSec, digests[i]); return err }},
+		operation{"hybrid_verify", func(i int) error { return verify(cal.HybridVerify(ecPub, pqc.TierStandard, stdPub, digests[i], hybridSigs[i])) }},
 	)
 	ek, dk, err := cal.KEMKeyGen()
 	if err != nil {
@@ -91,9 +107,9 @@ func cryptoOperations() ([]operation, error) {
 		return nil, errors.New("KEM shared secrets differ")
 	}
 	ops = append(ops,
-		operation{"mlkem512_keygen", func() error { _, _, err := cal.KEMKeyGen(); return err }},
-		operation{"mlkem512_encaps", func() error { _, _, err := cal.KEMEncapsulate(ek); return err }},
-		operation{"mlkem512_decaps", func() error { _, err := cal.KEMDecapsulate(dk, ct); return err }},
+		operation{"mlkem512_keygen", func(int) error { _, _, err := cal.KEMKeyGen(); return err }},
+		operation{"mlkem512_encaps", func(int) error { _, _, err := cal.KEMEncapsulate(ek); return err }},
+		operation{"mlkem512_decaps", func(int) error { _, err := cal.KEMDecapsulate(dk, ct); return err }},
 	)
 	initiator, err := p2p.GeneratePQCNodeKey()
 	if err != nil {
@@ -104,7 +120,7 @@ func cryptoOperations() ([]operation, error) {
 		return nil, err
 	}
 	binding := crypto.Keccak256([]byte("pq-rpi-gateway channel binding"))
-	ops = append(ops, operation{"sigma_v2_handshake", func() error { return handshake(initiator, responder, binding) }})
+	ops = append(ops, operation{"sigma_v2_handshake", func(int) error { return handshake(initiator, responder, binding) }})
 	return ops, nil
 }
 
@@ -142,7 +158,7 @@ func handshake(initiator, responder *p2p.PQCNodeKey, binding []byte) error {
 }
 
 func runCrypto(ctx context.Context, c config, out io.Writer) error {
-	ops, err := cryptoOperations()
+	ops, err := cryptoOperations(c.warmup + c.iters)
 	if err != nil {
 		return err
 	}
@@ -157,7 +173,7 @@ func runCrypto(ctx context.Context, c config, out io.Writer) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := op.call(); err != nil {
+			if err := op.call(i); err != nil {
 				return fmt.Errorf("%s warmup: %w", op.name, err)
 			}
 		}
@@ -167,7 +183,7 @@ func runCrypto(ctx context.Context, c config, out io.Writer) error {
 				return err
 			}
 			start := time.Now()
-			if err := op.call(); err != nil {
+			if err := op.call(c.warmup + i); err != nil {
 				return fmt.Errorf("%s: %w", op.name, err)
 			}
 			values[i] = float64(time.Since(start)) / float64(time.Microsecond)

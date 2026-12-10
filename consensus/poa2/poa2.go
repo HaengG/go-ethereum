@@ -1023,7 +1023,7 @@ func (p *PoA2) snapshot(chain consensus.ChainHeaderReader, number uint64, hash c
 	for i, j := 0, len(headers)-1; i < j; i, j = i+1, j-1 {
 		headers[i], headers[j] = headers[j], headers[i]
 	}
-	snap, err := snap.apply(headers)
+	snap, err := snap.apply(headers, chain.Config())
 	if err != nil {
 		return nil, err
 	}

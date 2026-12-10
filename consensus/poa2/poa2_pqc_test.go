@@ -338,37 +338,102 @@ func TestPQCDifferentKeys(t *testing.T) {
 }
 
 func TestVerifySealRejectsClassicalInPhase2(t *testing.T) {
-	eng, _ := newPQCEngine(t)
+	eng, pqcAddr := newPQCEngine(t)
 	ecKey, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
 	ecAddr := crypto.PubkeyToAddress(ecKey.PublicKey)
-	snap := newPQCSnapshot(ecAddr)
 
-	extra := make([]byte, extraVanity+extraSeal)
-	header := minimalHeader(10, extra)
-	sig, err := crypto.Sign(SealHash(header).Bytes(), ecKey)
-	if err != nil {
-		t.Fatalf("crypto.Sign: %v", err)
-	}
-	copy(header.Extra[extraVanity:], sig)
-
-	// Phase 1 (MandatoryHybridBlock=20 > 10): classical seal permitted
-	cfgP1 := &params.ChainConfig{PQC: &params.PQCConfig{
-		HybridForkBlock:      big.NewInt(1),
-		MandatoryHybridBlock: big.NewInt(20),
-	}}
-	if err := eng.verifySeal(cfgP1, snap, header); err != nil {
-		t.Fatalf("Phase 1 should allow classical seal, got %v", err)
-	}
-
-	// Phase 2 (MandatoryHybridBlock=10 <= 10): classical seal MUST be rejected
-	cfgP2 := &params.ChainConfig{PQC: &params.PQCConfig{
+	cfg := &params.ChainConfig{PQC: &params.PQCConfig{
 		HybridForkBlock:      big.NewInt(1),
 		MandatoryHybridBlock: big.NewInt(10),
 	}}
-	if err := eng.verifySeal(cfgP2, snap, header); !errors.Is(err, errClassicalSealForbidden) {
-		t.Fatalf("Phase 2 should reject classical seal with errClassicalSealForbidden, got %v", err)
+
+	signClassical := func(num uint64, candidate common.Address, nonce types.BlockNonce) *types.Header {
+		extra := make([]byte, extraVanity+extraSeal)
+		h := minimalHeader(num, extra)
+		h.Coinbase = candidate
+		h.Nonce = nonce
+		sig, err := crypto.Sign(SealHash(h).Bytes(), ecKey)
+		if err != nil {
+			t.Fatalf("crypto.Sign: %v", err)
+		}
+		copy(h.Extra[extraVanity:], sig)
+		return h
+	}
+
+	var authNonce, dropNonce types.BlockNonce
+	copy(authNonce[:], nonceAuthVote)
+	copy(dropNonce[:], nonceDropVote)
+	candidate := common.HexToAddress("0x000000000000000000000000000000000000cafe")
+
+	// 1. Just before boundary (block 9 = MandatoryHybridBlock - 1): classical seal & vote permitted.
+	snap8 := newPQCSnapshot(ecAddr)
+	snap8.Number = 8
+	snap8.sigcache = eng.signatures
+	h9 := signClassical(9, candidate, authNonce)
+	if err := eng.verifySeal(cfg, snap8, h9); err != nil {
+		t.Fatalf("Phase 1 (block 9, boundary-1) should allow classical seal, got %v", err)
+	}
+	snap9, err := snap8.apply([]*types.Header{h9}, cfg)
+	if err != nil {
+		t.Fatalf("Phase 1 (block 9) snapshot.apply should allow classical seal+vote, got %v", err)
+	}
+	if _, ok := snap9.Signers[candidate]; !ok {
+		t.Fatal("Phase 1 (block 9) classical auth vote by sole active validator should have taken effect")
+	}
+
+	// 2. At boundary (block 10 = MandatoryHybridBlock): classical seal MUST be rejected
+	//    both in verifySeal and in snapshot.apply, including validator Propose/Discard/Transition votes.
+	snapAt9 := newPQCSnapshot(ecAddr)
+	snapAt9.Number = 9
+	snapAt9.sigcache = eng.signatures
+	for _, tc := range []struct {
+		name  string
+		nonce types.BlockNonce
+	}{
+		{"plain", types.BlockNonce{}},
+		{"auth_vote", authNonce},
+		{"drop_vote", dropNonce},
+		{"transition_vote", nonceTransitionVote},
+	} {
+		h10 := signClassical(10, candidate, tc.nonce)
+		if err := eng.verifySeal(cfg, snapAt9, h10); !errors.Is(err, errClassicalSealForbidden) {
+			t.Fatalf("Phase 2 (block 10, %s) verifySeal: got %v, want errClassicalSealForbidden", tc.name, err)
+		}
+		if _, err := snapAt9.apply([]*types.Header{h10}, cfg); !errors.Is(err, errClassicalSealForbidden) {
+			t.Fatalf("Phase 2 (block 10, %s) snapshot.apply: got %v, want errClassicalSealForbidden", tc.name, err)
+		}
+	}
+
+	// 3. At boundary (block 10 = MandatoryHybridBlock): ML-DSA-44 seal + vote MUST succeed.
+	snapPQC9 := newPQCSnapshot(pqcAddr)
+	snapPQC9.Number = 9
+	snapPQC9.sigcache = eng.signatures
+	h10PQC := minimalHeader(10, EncodeNonEpochExtraPQC(make([]byte, extraVanity)))
+	h10PQC.Coinbase = candidate
+	h10PQC.Nonce = authNonce
+	eng.lock.RLock()
+	secKey := eng.pqcSecKey
+	pubKey := eng.pqcPubKey
+	eng.lock.RUnlock()
+	sigPQC, err := pqc.Default.DSASign(pqc.TierConsensus, secKey, PQCSealHash(h10PQC).Bytes())
+	if err != nil {
+		t.Fatalf("DSASign: %v", err)
+	}
+	h10PQC.Extra, err = SealIntoPQCExtra(h10PQC.Extra, pubKey, sigPQC)
+	if err != nil {
+		t.Fatalf("SealIntoPQCExtra: %v", err)
+	}
+	if err := eng.verifySeal(cfg, snapPQC9, h10PQC); err != nil {
+		t.Fatalf("Phase 2 (block 10) ML-DSA-44 seal should succeed, got %v", err)
+	}
+	snapPQC10, err := snapPQC9.apply([]*types.Header{h10PQC}, cfg)
+	if err != nil {
+		t.Fatalf("Phase 2 (block 10) ML-DSA-44 snapshot.apply should succeed, got %v", err)
+	}
+	if _, ok := snapPQC10.Signers[candidate]; !ok {
+		t.Fatal("Phase 2 (block 10) ML-DSA-44 auth vote should have taken effect")
 	}
 }

@@ -207,7 +207,7 @@ func (s *Snapshot) uncastVote(address common.Address, authorize bool) bool {
 }
 
 // apply progresses the snapshot by applying a series of sequential headers.
-func (s *Snapshot) apply(headers []*types.Header) (*Snapshot, error) {
+func (s *Snapshot) apply(headers []*types.Header, chainCfg *params.ChainConfig) (*Snapshot, error) {
 	if len(headers) == 0 {
 		return s, nil
 	}
@@ -254,6 +254,9 @@ func (s *Snapshot) apply(headers []*types.Header) (*Snapshot, error) {
 			signer = pqc.PubkeyToAddress(pubKey)
 			snap.ValidatorPubKeys[signer] = common.CopyBytes(pubKey)
 		} else {
+			if chainCfg != nil && params.PQCPhase(chainCfg.PQC, header.Number) >= params.PQCPhase2 {
+				return nil, errClassicalSealForbidden
+			}
 			var err error
 			signer, err = ecrecover(header, snap.sigcache)
 			if err != nil {

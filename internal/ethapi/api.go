@@ -1620,8 +1620,10 @@ func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction) (c
 	// Print a log with full tx details for manual investigations and interventions
 	head := b.CurrentBlock()
 	signer := types.MakeSigner(b.ChainConfig(), head.Number, head.Time)
+	isPQCHash := false
 	if b.ChainConfig().PQC != nil {
 		if mode, ok := tx.PQCPubKeyMode(); ok && mode == types.PubKeyModeHash {
+			isPQCHash = true
 			if stateDB, _, err := b.StateAndHeaderByNumber(ctx, rpc.LatestBlockNumber); err == nil && stateDB != nil {
 				signer = core.NewPQCRegistrySigner(signer, func() vm.StateDB { return stateDB })
 			}
@@ -1629,6 +1631,10 @@ func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction) (c
 	}
 	from, err := types.Sender(signer, tx)
 	if err != nil {
+		if isPQCHash {
+			log.Debug("Submitted PQC-Hash transaction (post-admission sender lookup deferred)", "hash", tx.Hash().Hex(), "nonce", tx.Nonce(), "err", err)
+			return tx.Hash(), nil
+		}
 		return common.Hash{}, err
 	}
 

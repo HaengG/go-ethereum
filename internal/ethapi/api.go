@@ -1620,6 +1620,13 @@ func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction) (c
 	// Print a log with full tx details for manual investigations and interventions
 	head := b.CurrentBlock()
 	signer := types.MakeSigner(b.ChainConfig(), head.Number, head.Time)
+	if b.ChainConfig().PQC != nil {
+		if mode, ok := tx.PQCPubKeyMode(); ok && mode == types.PubKeyModeHash {
+			if stateDB, _, err := b.StateAndHeaderByNumber(ctx, rpc.LatestBlockNumber); err == nil && stateDB != nil {
+				signer = core.NewPQCRegistrySigner(signer, func() vm.StateDB { return stateDB })
+			}
+		}
+	}
 	from, err := types.Sender(signer, tx)
 	if err != nil {
 		return common.Hash{}, err

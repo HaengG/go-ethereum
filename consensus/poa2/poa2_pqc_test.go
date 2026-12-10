@@ -1,11 +1,13 @@
 package poa2
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	pqc "github.com/ethereum/go-ethereum/crypto/pqc"
 	"github.com/ethereum/go-ethereum/params"
 )
@@ -332,5 +334,41 @@ func TestPQCDifferentKeys(t *testing.T) {
 	err := engB.verifyPQCSeal(snap, header)
 	if err == nil {
 		t.Fatal("expected error: signer A is not in snap (only B is)")
+	}
+}
+
+func TestVerifySealRejectsClassicalInPhase2(t *testing.T) {
+	eng, _ := newPQCEngine(t)
+	ecKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	ecAddr := crypto.PubkeyToAddress(ecKey.PublicKey)
+	snap := newPQCSnapshot(ecAddr)
+
+	extra := make([]byte, extraVanity+extraSeal)
+	header := minimalHeader(10, extra)
+	sig, err := crypto.Sign(SealHash(header).Bytes(), ecKey)
+	if err != nil {
+		t.Fatalf("crypto.Sign: %v", err)
+	}
+	copy(header.Extra[extraVanity:], sig)
+
+	// Phase 1 (MandatoryHybridBlock=20 > 10): classical seal permitted
+	cfgP1 := &params.ChainConfig{PQC: &params.PQCConfig{
+		HybridForkBlock:      big.NewInt(1),
+		MandatoryHybridBlock: big.NewInt(20),
+	}}
+	if err := eng.verifySeal(cfgP1, snap, header); err != nil {
+		t.Fatalf("Phase 1 should allow classical seal, got %v", err)
+	}
+
+	// Phase 2 (MandatoryHybridBlock=10 <= 10): classical seal MUST be rejected
+	cfgP2 := &params.ChainConfig{PQC: &params.PQCConfig{
+		HybridForkBlock:      big.NewInt(1),
+		MandatoryHybridBlock: big.NewInt(10),
+	}}
+	if err := eng.verifySeal(cfgP2, snap, header); !errors.Is(err, errClassicalSealForbidden) {
+		t.Fatalf("Phase 2 should reject classical seal with errClassicalSealForbidden, got %v", err)
 	}
 }

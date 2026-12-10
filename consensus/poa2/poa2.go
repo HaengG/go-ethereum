@@ -54,6 +54,8 @@ var (
 
 	diffInTurn = big.NewInt(2) // in-turn signer difficulty
 	diffNoTurn = big.NewInt(1) // out-of-turn signer difficulty
+
+	errClassicalSealForbidden = errors.New("classical ECDSA block seal forbidden at or after MandatoryHybridBlock")
 )
 
 // SignerFn is a function that signs a hash on behalf of the given account.
@@ -391,11 +393,11 @@ func (p *PoA2) verifyCascadingFields(chain consensus.ChainHeaderReader, header *
 		}
 	}
 
-	return p.verifySeal(snap, header)
+	return p.verifySeal(chain.Config(), snap, header)
 }
 
 // verifySeal checks the cryptographic signature and validates sealer eligibility.
-func (p *PoA2) verifySeal(snap *Snapshot, header *types.Header) error {
+func (p *PoA2) verifySeal(chainCfg *params.ChainConfig, snap *Snapshot, header *types.Header) error {
 	number := header.Number.Uint64()
 	if number == 0 {
 		return errUnknownBlock
@@ -404,6 +406,9 @@ func (p *PoA2) verifySeal(snap *Snapshot, header *types.Header) error {
 	// Dispatch to PQC verification when the block carries an ML-DSA seal.
 	if isPQCSeal(header.Extra) {
 		return p.verifyPQCSeal(snap, header)
+	}
+	if chainCfg != nil && params.PQCPhase(chainCfg.PQC, header.Number) >= params.PQCPhase2 {
+		return errClassicalSealForbidden
 	}
 
 	signer, err := ecrecover(header, p.signatures)
